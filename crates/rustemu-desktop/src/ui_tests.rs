@@ -1620,6 +1620,140 @@ fn kernel_to_floppy_and_boot_with_the_loader_source() {
     assert_eq!((m.cpu.cs(), m.cpu.regs[0]), (0x0800, 0x1234));
 }
 
+/// A floppy image for the OS tests (see `rustemu-session/tests/os_boot.rs`), or `None`.
+fn os_image(var: &str, file: &str) -> Option<Vec<u8>> {
+    let path = std::env::var_os(var)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(file));
+    std::fs::read(path).ok()
+}
+
+/// Boots `image` from FLOPPY_0 in the GUI and runs it.
+fn boot_os_in_gui(image: Vec<u8>) -> Harness<'static, App> {
+    let mut h = harness(app_with_example(0));
+    h.run();
+    h.state_mut().session.x86_mut().unwrap().floppies[0] = image;
+    h.state_mut().boot_from_floppy(0);
+    assert!(h.state().windows[Tool::Screen]);
+    h.state_mut().start_run();
+    h
+}
+
+/// Runs frames of the GUI until the emulator screen shows `text`.
+fn run_until_screen(h: &mut Harness<'static, App>, text: &str) {
+    for _ in 0..5000 {
+        let ctx = h.ctx.clone();
+        h.state_mut().tick(&ctx);
+        h.step();
+        if h.state().session.x86().unwrap().screen_text().contains(text) {
+            return;
+        }
+    }
+    panic!("no {text:?}: {}\n{}", h.state().status, h.state().session.x86().unwrap().screen_text());
+}
+
+/// Types into the emulator screen (keys reach the OS through IRQ1).
+fn type_in_gui(h: &mut Harness<'static, App>, text: &str) {
+    for c in text.bytes() {
+        h.state_mut().session.x86_mut().unwrap().push_char(c);
+    }
+}
+
+/// Emulator → Virtual drive → hard disk → create new hard disk → 64 MB attaches an empty disk.
+#[test]
+fn hard_disk_menu_creates_a_disk() {
+    let mut h = harness(app_with_example(0));
+    h.run();
+    h.get_by_label("Emulator").click();
+    h.run();
+    h.get_by_label("Virtual drive").click();
+    h.run();
+    h.get_by_label("hard disk").click();
+    h.run();
+    h.get_by_label("create new hard disk").click();
+    h.run();
+    h.get_by_label("64 MB").click();
+    h.run();
+    let disk = h.state().session.x86().unwrap().hard_disk.as_ref().expect("a hard disk");
+    assert_eq!((disk.cylinders, disk.heads, disk.sectors), (130, 16, 63));
+    assert!(h.state().status.contains("an empty 64 MB hard disk"), "{}", h.state().status);
+    // Options → Resource usage reports it.
+    let report = h.state().resource_usage();
+    let disk = report.usage.iter().find(|r| r.resource == rustemu_target::resources::Resource::DiskBytes);
+    assert_eq!(disk.map(|r| (r.used, r.owner)), Some((130 * 16 * 63 * 512, "hard disk")));
+}
+
+/// In the browser the hard disk menu only points to the desktop app.
+#[test]
+fn hard_disk_menu_in_the_browser_points_to_the_desktop() {
+    let mut app = app_with_example(0);
+    app.front.browser = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("Emulator").click();
+    h.run();
+    h.get_by_label("Virtual drive").click();
+    h.run();
+    h.get_by_label("hard disk").click();
+    h.run();
+    h.get_by_label("Download RustEmu8086 for the desktop");
+    assert!(h.query_by_label("create new hard disk").is_none());
+}
+
+/// Real operating systems in the GUI: the run loop keeps going while they idle in HLT (the timer
+/// wakes them), keys typed in the screen arrive. Skipped without the images.
+#[test]
+fn operating_systems_run_in_the_emulator() {
+    use rustemu_ui::app::RunMode;
+    if let Some(image) = os_image("SVARDOS_IMG", "svardos/svdos-1.44M-disk-1.img") {
+        let mut h = boot_os_in_gui(image);
+        run_until_screen(&mut h, "Welcome to SvarDOS");
+        type_in_gui(&mut h, "\x1bver\r");
+        run_until_screen(&mut h, "SvarCOM shell");
+        run_until_screen(&mut h, "SvarCOM shell ver 2025.1\n\nA:\\>");
+        assert_eq!(h.state().run, RunMode::Running, "{}", h.state().status);
+        h.run_steps(4);
+        save(&mut h, "63_svardos");
+    }
+    if let Some(image) = os_image("FREEDOS_IMG", "freedos/x86BOOT.img") {
+        let mut h = boot_os_in_gui(image);
+        run_until_screen(&mut h, "Please select your language");
+        type_in_gui(&mut h, "1");
+        run_until_screen(&mut h, "Do you want to proceed [Y,N]?");
+        type_in_gui(&mut h, "n\r");
+        run_until_screen(&mut h, "has been aborted");
+        type_in_gui(&mut h, "cls\rver /r\r");
+        run_until_screen(&mut h, "[compiled May 13 2021]\nA:\\>");
+        assert_eq!(h.state().run, RunMode::Running, "{}", h.state().status);
+        h.run_steps(4);
+        save(&mut h, "65_freedos");
+    }
+    if let Some(disk) = os_image("FREEDOS_HD", "freedos/hd64.img") {
+        // FreeDOS installed on the hard disk boots without a floppy.
+        let mut h = harness(app_with_example(0));
+        h.run();
+        let disk = rustemu_core::disk::HardDisk::from_image(disk).unwrap();
+        h.state_mut().session.x86_mut().unwrap().attach_hard_disk(Some(disk));
+        h.state_mut().boot_from_hard_disk();
+        assert!(h.state().status.starts_with("Booted from the hard disk"), "{}", h.state().status);
+        h.state_mut().start_run();
+        run_until_screen(&mut h, "C:\\>");
+        type_in_gui(&mut h, "ver /r\r");
+        run_until_screen(&mut h, "[compiled May 13 2021]\nC:\\>");
+        h.run_steps(4);
+        save(&mut h, "66_freedos_hard_disk");
+    }
+    if let Some(image) = os_image("ELKS_IMG", "elks/fd1440-minix.img") {
+        let mut h = boot_os_in_gui(image);
+        run_until_screen(&mut h, "login:");
+        type_in_gui(&mut h, "root\runame -a\r");
+        run_until_screen(&mut h, "ibmpc i8086\n#");
+        assert_eq!(h.state().run, RunMode::Running, "{}", h.state().status);
+        h.run_steps(4);
+        save(&mut h, "64_elks");
+    }
+}
+
 #[test]
 fn reference_in_russian() {
     use rustemu_ui::reference::{Lang, Topic};

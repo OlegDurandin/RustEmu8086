@@ -143,7 +143,7 @@ pub(crate) fn open_drive_folder(app: &App) {
 /// drive, FLOPPY_0, kept in memory; images are loaded and saved explicitly. The drives are the
 /// 8086's (DOS drive C:, INT 13h floppies): the menu is empty for another processor.
 pub fn virtual_drive_menu(app: &mut App, ui: &mut Ui) {
-    use rustemu_core::machine::{FLOPPY_SIZE, MAX_FLOPPIES};
+    use rustemu_core::machine::MAX_FLOPPIES;
     ui.set_min_width(330.0);
     if app.session.x86().is_none() {
         ui.weak("no virtual drives for this processor");
@@ -202,15 +202,12 @@ pub fn virtual_drive_menu(app: &mut App, ui: &mut Ui) {
             if ui.button(format!("into FLOPPY_{d}…")).clicked()
                 && let Some(p) = crate::platform::pick_file(&[], None)
             {
-                match std::fs::read(&p) {
-                    Ok(mut b) => {
-                        b.resize(b.len().max(FLOPPY_SIZE), 0);
-                        if let Some(m) = app.session.x86_mut() {
-                            m.floppies[d] = b;
-                        }
-                        app.status = format!("FLOPPY_{d} loaded from {}", p.display());
-                    }
-                    Err(e) => app.notice("Virtual drive", &e.to_string()),
+                // A swap while the OS runs is seen through the change line (INT 13h/16h).
+                let loaded = read_image(&p, rustemu_core::machine::FLOPPY_SIZE)
+                    .and_then(|b| app.session.x86_mut().ok_or("no 8086".to_string())?.insert_floppy(d, b));
+                match loaded {
+                    Ok(()) => app.status = format!("FLOPPY_{d} loaded from {}", p.display()),
+                    Err(e) => app.notice("Virtual drive", &e),
                 }
             }
         }
@@ -226,6 +223,99 @@ pub fn virtual_drive_menu(app: &mut App, ui: &mut Ui) {
             }
         }
     });
+    ui.separator();
+    hard_disk_menu(app, ui);
+}
+
+/// The hard disk part of the virtual drive menu: create, load, save, remove, boot. Desktop only:
+/// the browser shows where to get the desktop app (a disk image of hundreds of megabytes does not
+/// belong in a web page's memory and storage).
+fn hard_disk_menu(app: &mut App, ui: &mut Ui) {
+    use rustemu_core::disk::HardDisk;
+    let present = app.session.x86().is_some_and(|m| m.hard_disk.is_some());
+    ui.menu_button("hard disk", |ui| {
+        ui.set_min_width(260.0);
+        if app.front.browser {
+            ui.label("A hard disk (installing an OS such as FreeDOS) is in the desktop app.");
+            if ui.link("Download RustEmu8086 for the desktop").on_hover_text(crate::app::RELEASES_URL).clicked() {
+                crate::platform::open_url(crate::app::RELEASES_URL);
+                ui.close();
+            }
+            return;
+        }
+        if let Some(d) = app.session.x86().and_then(|m| m.hard_disk.as_ref()) {
+            ui.weak(format!(
+                "{} MB: {} cylinders, {} heads, {} sectors",
+                d.data.len() / (1024 * 1024),
+                d.cylinders,
+                d.heads,
+                d.sectors
+            ));
+        } else {
+            ui.weak("no hard disk");
+        }
+        ui.separator();
+        ui.menu_button("create new hard disk", |ui| {
+            for mb in [32, 64, 128] {
+                if ui
+                    .button(format!("{mb} MB"))
+                    .on_hover_text("An empty disk (INT 13h drive 80h): an OS partitions and formats it")
+                    .clicked()
+                {
+                    attach(app, HardDisk::new(mb), &format!("an empty {mb} MB hard disk"));
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("load hard disk image…").clicked()
+            && let Some(p) = crate::platform::pick_file(&[], None)
+        {
+            let disk = read_image(&p, rustemu_core::disk::MAX_BYTES).and_then(HardDisk::from_image);
+            attach(app, disk, &p.display().to_string());
+        }
+        if ui.add_enabled(present, egui::Button::new("save hard disk image…")).clicked()
+            && let Some(p) = crate::platform::save_file(&[], None, "harddisk.img")
+            && let Some(d) = app.session.x86().and_then(|m| m.hard_disk.as_ref())
+            && let Err(e) = std::fs::write(&p, &d.data)
+        {
+            app.notice("Virtual drive", &e.to_string());
+        }
+        if ui.add_enabled(present, egui::Button::new("remove hard disk")).clicked()
+            && let Some(m) = app.session.x86_mut()
+        {
+            m.attach_hard_disk(None);
+            app.status = "Hard disk removed".into();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(present, egui::Button::new("boot from hard disk"))
+            .on_hover_text("Loads its master boot record at 0000:7C00, DL = 80h")
+            .clicked()
+        {
+            app.boot_from_hard_disk();
+            ui.close();
+        }
+    });
+}
+
+/// Reads a disk image of at most `max` bytes; a larger file is refused before it is read.
+fn read_image(path: &std::path::Path, max: usize) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if len > max as u64 {
+        return Err(format!("{} is {len} bytes: a disk image here is at most {max} bytes", path.display()));
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+fn attach(app: &mut App, disk: Result<rustemu_core::disk::HardDisk, String>, what: &str) {
+    match (disk, app.session.x86_mut()) {
+        (Ok(d), Some(m)) => {
+            m.attach_hard_disk(Some(d));
+            app.status = format!("Hard disk attached: {what} (INT 13h drive 80h)");
+        }
+        (Err(e), _) => app.notice("Virtual drive", &e),
+        (_, None) => {}
+    }
 }
 
 /// Number of floppy drives (FLOPPY_0..) of the 8086.

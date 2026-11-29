@@ -312,6 +312,25 @@ impl Devices {
         }
     }
 
+    /// A port with a device behind it (Emu8086's devices, the VGA DAC and status): the rest
+    /// only latch what was written.
+    pub fn is_device_port(port: u16) -> bool {
+        use ports::*;
+        matches!(port, 0x3C7..=0x3C9 | 0x3DA)
+            || [
+                TRAFFIC_LIGHTS,
+                STEPPER_MOTOR,
+                ROBOT_COMMAND,
+                ROBOT_DATA,
+                ROBOT_STATUS,
+                THERMOMETER,
+                HEATER,
+                PRINTER,
+                LED_DISPLAY,
+            ]
+            .contains(&port)
+    }
+
     /// IN of a byte: the device behind `port`, or the last value written to it.
     pub fn input8(&mut self, port: u16) -> u8 {
         match port {

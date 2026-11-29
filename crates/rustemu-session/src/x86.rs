@@ -151,16 +151,26 @@ impl Session {
     /// DL holds the drive number. When the sector is the boot program assembled last, its source
     /// stays: the boot code is debugged line by line.
     ///
+    /// The machine then runs an operating system ([`rustemu_core::Machine::boot_os`]): the PC/XT
+    /// hardware (interrupt controller, timer, keyboard IRQ, CMOS), HLT waits for an interrupt and
+    /// INT 19h boots the floppy again.
+    ///
     /// Returns whether the sector ends with the boot signature 55h AAh. A sector without it is
     /// still booted, as Emu8086 does (its own `micro-os_loader.asm` has none), but a real BIOS or
     /// QEMU would refuse it: the emulator log says so and the caller can warn.
     pub fn boot_from_floppy(&mut self, drive: usize) -> Result<bool, String> {
+        self.boot_from_drive(drive as u8)
+    }
+
+    /// Boots from the hard disk (INT 13h drive 80h): its master boot record goes to 0000:7C00, as
+    /// [`Session::boot_from_floppy`] does with a floppy.
+    pub fn boot_from_hard_disk(&mut self) -> Result<bool, String> {
+        self.boot_from_drive(0x80)
+    }
+
+    fn boot_from_drive(&mut self, drive: u8) -> Result<bool, String> {
         let m = self.x86().ok_or(NOT_8086)?;
-        let fl = m.floppies.get(drive).ok_or(format!("there is no FLOPPY_{drive}"))?;
-        if fl.len() < 512 {
-            return Err(format!("FLOPPY_{drive} is empty"));
-        }
-        let sector = fl[..512].to_vec();
+        let sector = m.boot_sector(drive)?;
         let program = self.program.clone().filter(|p| {
             let image = p.file_bytes();
             p.format == Format::Boot && sector.get(..image.len()) == Some(&image[..])
@@ -169,8 +179,10 @@ impl Session {
         self.load_bytes_with_program(Loadable::Boot, sector, program)?;
         let m = self.machine_mut()?;
         m.cpu.regs[rustemu_core::cpu::DX] = drive as u16;
+        // An OS gets the PC hardware; it idles with HLT, which is not the end of the program.
+        m.boot_os(drive);
         if !signed {
-            m.log.push(format!("{BOOT_SIGNATURE_WARNING} (FLOPPY_{drive})"));
+            m.log.push(format!("{BOOT_SIGNATURE_WARNING} ({})", rustemu_core::machine::drive_name(drive)));
         }
         Ok(signed)
     }

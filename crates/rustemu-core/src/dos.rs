@@ -196,7 +196,7 @@ impl Machine {
         self.cpu.regs[AX] as u8
     }
 
-    fn set_al(&mut self, v: u8) {
+    pub(crate) fn set_al(&mut self, v: u8) {
         self.cpu.regs[AX] = (self.cpu.regs[AX] & 0xFF00) | v as u16;
     }
 
@@ -999,7 +999,7 @@ fn io_code(e: &std::io::Error) -> u16 {
 }
 
 /// Local time of the host.
-fn host_now() -> DateTime {
+pub(crate) fn host_now() -> DateTime {
     let secs =
         web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     let offset = local_utc_offset_secs();

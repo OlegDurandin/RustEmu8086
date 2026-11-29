@@ -414,7 +414,21 @@ impl App {
     /// Virtual drive -> boot from virtual floppy. The boot program assembled last keeps its source
     /// when it is what the floppy holds (see `Session::boot_from_floppy`).
     pub fn boot_from_floppy(&mut self, drive: usize) {
-        let signed = match self.session.boot_from_floppy(drive) {
+        self.boot_from(drive as u8);
+    }
+
+    /// Virtual drive -> hard disk -> boot from the hard disk (its master boot record).
+    pub fn boot_from_hard_disk(&mut self) {
+        self.boot_from(0x80);
+    }
+
+    fn boot_from(&mut self, drive: u8) {
+        let booted = if drive == 0x80 {
+            self.session.boot_from_hard_disk()
+        } else {
+            self.session.boot_from_floppy(drive as usize)
+        };
+        let signed = match booted {
             Ok(signed) if self.session.program.is_some() => {
                 self.after_load();
                 signed
@@ -425,9 +439,13 @@ impl App {
             }
             Err(e) => return self.notice("Virtual drive", &e),
         };
+        // An operating system talks to the user through the screen and the keyboard.
+        self.windows[Tool::Screen] = true;
+        self.screen.focus_request = true;
         let warning =
             if signed { String::new() } else { " (no 55AAh boot signature: a real BIOS would not boot it)".into() };
-        self.status = format!("Booted from FLOPPY_{drive}{warning} - {}", self.status);
+        let name = if drive == 0x80 { "the hard disk".to_string() } else { format!("FLOPPY_{drive}") };
+        self.status = format!("Booted from {name}{warning} - {}", self.status);
     }
 
     /// After loading code without debug information (binary file, boot from floppy).

@@ -13,6 +13,7 @@
 - [emu8086.inc library](Emu8086-inc-library)
 - [BIOS and DOS interrupts](BIOS-and-DOS-interrupts)
 - [Virtual devices](Virtual-devices)
+- [Operating systems](Operating-systems)
 - [MIPS32](MIPS32)
 
 **The app**
@@ -45,6 +46,7 @@
 - [Библиотека emu8086.inc](Библиотека-emu8086)
 - [Прерывания BIOS и DOS](Прерывания-BIOS-и-DOS)
 - [Виртуальные устройства](Виртуальные-устройства)
+- [Операционные системы](Операционные-системы)
 - [Процессор MIPS32](Процессор-MIPS32)
 
 **Приложение**

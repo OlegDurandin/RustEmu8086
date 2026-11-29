@@ -65,11 +65,17 @@ fn emulator_ui(app: &mut App, ui: &mut Ui) {
     });
     stale_banner(app, ui);
     controls(app, ui, |app, ui| {
+        // A booted OS has the real timer: IRQ0 at the rate it programmed, always on.
+        let booted = app.session.x86().is_some_and(|m| m.is_booted_os());
+        let hint = if booted {
+            "The booted OS has the PC timer 8253: IRQ0 at the rate it programmed, always on."
+        } else {
+            "Deliver IRQ0 18.2 times a second (INT 08h → INT 1Ch). The BIOS tick count advances either way."
+        };
         if ui
-            .checkbox(&mut app.settings.timer_irq, "timer IRQ")
-            .on_hover_text(
-                "Deliver IRQ0 18.2 times a second (INT 08h → INT 1Ch). The BIOS tick count advances either way.",
-            )
+            .add_enabled(!booted, egui::Checkbox::new(&mut app.settings.timer_irq, "timer IRQ"))
+            .on_hover_text(hint)
+            .on_disabled_hover_text(hint)
             .changed()
             && let Some(m) = app.session.x86_mut()
         {

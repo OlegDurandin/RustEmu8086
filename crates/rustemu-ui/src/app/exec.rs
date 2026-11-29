@@ -307,6 +307,9 @@ impl App {
                     self.status = format!("{pc_name} = {at}");
                 }
             }
+            Event::Sleeping if self.session.x86().is_some_and(|m| m.is_idle()) => {
+                self.status = "Idle (HLT) - the OS waits for an interrupt; type in the emulator screen".into();
+            }
             Event::Sleeping => {
                 self.status = "Waiting (INT 15h/86h)...".into();
             }
