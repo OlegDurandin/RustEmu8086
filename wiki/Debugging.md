@@ -75,7 +75,7 @@ The buttons at the bottom of the emulator window are as in Emu8086:
 | **screen** | the emulator screen |
 | **source** | the source with the current line |
 | **reset** | load the program again |
-| **aux** | memory, ALU, FPU (8087 coprocessor), stop on condition, symbol table, listing, breakpoints, watch, call stack, devices, log |
+| **aux** | memory, ALU, last step, FPU (8087 coprocessor), stop on condition, symbol table, listing, breakpoints, watch, call stack, devices, log |
 | **vars** | variables and constants (hex / dec / signed / bin / ascii) |
 | **debug** | a state log after every stop and a DEBUG.EXE-style console |
 | **stack** | the stack from SS:FFFE, the current SP highlighted |
@@ -107,6 +107,23 @@ is *aux* → *stop on condition*, or the **debug** menu of the emulator window.
   [8087 coprocessor](8087-coprocessor)).
 - **ALU** — the last arithmetic or logic operation: operands and the result in hex, binary and decimal, flags
   before and after.
+- **last step** (emulator **aux** / **view** menu; MIPS — the **last step** button) — the last executed instruction
+  and its line, what it changed (`DX 0000h → 0108h`, `CF 0 → 1`, bytes of memory) and, with *why did this happen?*,
+  how the flags follow from the operands and the result. The same card as on the tablet.
+
+## Interrupts and ports
+
+**aux → interrupts & ports** (8086; also the **View** menu) — what a program or an operating system asks the BIOS
+and the hardware:
+
+- **record** — every `INT nn` (also `INT 3`, `INTO`) with AX–DX and, for the BIOS services, what they answered
+  (`→ AX=0001`, `CF=1` on an error); `IN`/`OUT` with the port and the value; hardware IRQs. Calls to the BIOS
+  reached by a far call (an OS chaining to the old vector) are marked *(far call)*. Names of the functions come
+  from the reference (`INT 13h AH=02h Read sectors`). The log keeps the last 5,000 events, newest on top;
+  **counts** shows how many times each function and port was used. Recording slows the emulation down a little.
+- **breakpoints** — *INT* `13` *AH* `02` stops **before** that call (AH empty: any function), *port* `60` stops
+  **after** an `IN` or `OUT` of it. Right-click a row of the log: *break on INT … / port …*. The status line says
+  why it stopped: `Breakpoint: INT 13h AH=02h at 1FE0:7DBF`. The breakpoints work with recording off too.
 
 ## Expressions
 

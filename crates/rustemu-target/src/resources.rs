@@ -21,6 +21,8 @@ pub enum Resource {
     DriveBytes,
     /// Files and directories on the shared memory drive.
     DriveEntries,
+    /// The hard disk image of a booted OS (INT 13h drive 80h), bytes; the CHS maximum.
+    DiskBytes,
     /// Independent MIPS random streams.
     RandomStreams,
     /// Physical input text, UTF-8 bytes per assembly.
@@ -96,6 +98,8 @@ impl ResourceBudget {
             Resource::FileWriteBytes => 16 << 20,
             Resource::CreatedFiles | Resource::DriveEntries | Resource::SourceFiles => 1024,
             Resource::DriveBytes => 2 << 20,
+            // 1024 cylinders x 16 heads x 63 sectors x 512 bytes (504 MiB).
+            Resource::DiskBytes => 1024 * 16 * 63 * 512,
             Resource::RandomStreams => 4096,
             Resource::SourceBytes => 4 << 20,
             Resource::SourceLines => 250_000,
@@ -133,6 +137,7 @@ impl ResourceBudget {
             Resource::CreatedFiles => ("file layer (per run)", "files", Error),
             Resource::DriveBytes => ("memory drive", "bytes", Error),
             Resource::DriveEntries => ("memory drive", "entries", Error),
+            Resource::DiskBytes => ("hard disk", "bytes", Error),
             Resource::RandomStreams => ("MIPS machine", "streams", Error),
             Resource::SourceBytes | Resource::ExpandedBytes | Resource::LineBytes => ("assembler", "bytes", Error),
             Resource::SourceFiles => ("assembler", "files", Error),

@@ -322,7 +322,9 @@ fn emulator_menu(app: &mut App, ui: &mut Ui) {
             (Tool::Breakpoints, "Breakpoints"),
             (Tool::Watch, "Watch"),
             (Tool::CallStack, "Call stack"),
+            (Tool::Trace, "Interrupts & ports"),
             (Tool::Alu, "ALU"),
+            (Tool::LastStep, "Last step"),
             (Tool::Fpu, "FPU"),
         ] {
             if tool.available(app) {

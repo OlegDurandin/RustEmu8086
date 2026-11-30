@@ -8,6 +8,7 @@ pub mod bus;
 pub mod cpu;
 pub mod devices;
 pub mod disasm;
+pub mod disk;
 pub mod dos;
 pub mod font;
 pub mod fpu;
@@ -15,8 +16,10 @@ pub mod keyboard;
 pub mod log;
 pub mod machine;
 pub mod memdrive;
+pub mod pc;
 pub mod robot;
 pub mod target;
+pub mod trace;
 pub mod video;
 
 pub use bus::{Bus, Memory, linear};

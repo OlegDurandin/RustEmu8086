@@ -40,6 +40,7 @@ pub mod share;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod tools;
+pub mod trace_ui;
 pub mod units;
 pub mod utility;
 pub mod workspace;

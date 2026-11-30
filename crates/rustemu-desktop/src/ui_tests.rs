@@ -1620,6 +1620,199 @@ fn kernel_to_floppy_and_boot_with_the_loader_source() {
     assert_eq!((m.cpu.cs(), m.cpu.regs[0]), (0x0800, 0x1234));
 }
 
+/// A floppy image for the OS tests (see `rustemu-session/tests/os_boot.rs`), or `None`.
+fn os_image(var: &str, file: &str) -> Option<Vec<u8>> {
+    let path = std::env::var_os(var)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(file));
+    std::fs::read(path).ok()
+}
+
+/// Boots `image` from FLOPPY_0 in the GUI and runs it.
+fn boot_os_in_gui(image: Vec<u8>) -> Harness<'static, App> {
+    let mut h = harness(app_with_example(0));
+    h.run();
+    h.state_mut().session.x86_mut().unwrap().floppies[0] = image;
+    h.state_mut().boot_from_floppy(0);
+    assert!(h.state().windows[Tool::Screen]);
+    h.state_mut().start_run();
+    h
+}
+
+/// Runs frames of the GUI until the emulator screen shows `text`.
+fn run_until_screen(h: &mut Harness<'static, App>, text: &str) {
+    for _ in 0..5000 {
+        let ctx = h.ctx.clone();
+        h.state_mut().tick(&ctx);
+        h.step();
+        if h.state().session.x86().unwrap().screen_text().contains(text) {
+            return;
+        }
+    }
+    panic!("no {text:?}: {}\n{}", h.state().status, h.state().session.x86().unwrap().screen_text());
+}
+
+/// Types into the emulator screen (keys reach the OS through IRQ1).
+fn type_in_gui(h: &mut Harness<'static, App>, text: &str) {
+    for c in text.bytes() {
+        h.state_mut().session.x86_mut().unwrap().push_char(c);
+    }
+}
+
+/// The hard disk lives in a file: created there, changed sectors written back while running,
+/// attached again by the next start; Resource usage reports it.
+#[test]
+fn hard_disk_is_kept_in_its_file() {
+    let dir = std::env::temp_dir().join(format!("rustemu_hd_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("c.img");
+    let mut h = harness(app_with_example(0));
+    h.run();
+    // The menu: create (asks for a file), open, copy, remove, boot.
+    h.get_by_label("Emulator").click();
+    h.run();
+    h.get_by_label("Virtual drive").click();
+    h.run();
+    h.get_by_label("hard disk").click();
+    h.run();
+    h.get_by_label("no hard disk");
+    h.get_by_label("open hard disk image…");
+    h.get_by_label("create new hard disk").click();
+    h.run();
+    h.get_by_label("64 MB…");
+    // What "64 MB…" does once the file is chosen.
+    h.state_mut().create_hard_disk(&file, 64).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 130 * 16 * 63 * 512);
+    assert_eq!(h.state().hard_disk_file(), Some(file.as_path()));
+    let report = h.state().resource_usage();
+    let disk = report.usage.iter().find(|r| r.resource == rustemu_target::resources::Resource::DiskBytes);
+    assert_eq!(disk.map(|r| (r.used, r.owner)), Some((130 * 16 * 63 * 512, "hard disk")));
+    // A boot sector writes sector 2 with INT 13h; the paused app writes it to the file at once.
+    #[rustfmt::skip]
+    let code = [
+        0x31, 0xC0, 0x8E, 0xC0, 0xBB, 0x00, 0x06, 0xC6, 0x07, 0x5A,       // ES:BX = 0:600, [600h] = 5Ah
+        0xB8, 0x01, 0x03, 0xB9, 0x02, 0x00, 0xBA, 0x80, 0x00, 0xCD, 0x13, // write C0 H0 S2
+        0xF4,
+    ];
+    let m = h.state_mut().session.x86_mut().unwrap();
+    m.load_boot(&code).unwrap();
+    m.run(100);
+    assert!(m.hard_disk.as_ref().unwrap().is_dirty());
+    let ctx = h.ctx.clone();
+    h.state_mut().tick(&ctx);
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(bytes[512], 0x5A);
+    assert!(!h.state().session.x86().unwrap().hard_disk.as_ref().unwrap().is_dirty());
+    // The next start attaches it again.
+    h.state_mut().store_settings();
+    let mut next = App::with_settings(h.state().settings.clone());
+    next.restore_hard_disk();
+    assert_eq!(next.session.x86().unwrap().hard_disk.as_ref().unwrap().data[512], 0x5A);
+    // Removed: detached and forgotten (the file stays).
+    next.remove_hard_disk().unwrap();
+    assert!(next.settings.hard_disk.is_none() && next.session.x86().unwrap().hard_disk.is_none());
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The interrupts & ports window: the log of a booted program, and a breakpoint on INT 13h that
+/// stops before the call with its reason in the status line.
+#[test]
+fn trace_window_logs_and_breaks_on_interrupts() {
+    use rustemu_core::trace::IntBreak;
+    let mut h = harness(app_with_example(0));
+    h.run();
+    // MOV AH,0Eh; MOV AL,'A'; INT 10h; MOV AH,8; MOV DL,0; INT 13h; HLT
+    let code = [0xB4, 0x0E, 0xB0, 0x41, 0xCD, 0x10, 0xB4, 0x08, 0xB2, 0x00, 0xCD, 0x13, 0xF4];
+    let m = h.state_mut().session.x86_mut().unwrap();
+    m.load_boot(&code).unwrap();
+    m.sys.trace.enabled = true;
+    m.sys.trace.int_breaks.push(IntBreak { vector: 0x13, ah: Some(0x08) });
+    h.state_mut().windows[Tool::Trace] = true;
+    h.state_mut().start_run();
+    for _ in 0..10 {
+        let ctx = h.ctx.clone();
+        h.state_mut().tick(&ctx);
+        h.step();
+    }
+    assert!(h.state().status.starts_with("Breakpoint: INT 13h AH=08h at 0000:7C0A"), "{}", h.state().status);
+    h.run_steps(4);
+    h.get_by_label_contains("INT 10h AH=0Eh Teletype output");
+    h.get_by_label_contains("before INT 13h AH=08h");
+    save(&mut h, "67_trace_window");
+}
+
+/// In the browser the hard disk menu only points to the desktop app.
+#[test]
+fn hard_disk_menu_in_the_browser_points_to_the_desktop() {
+    let mut app = app_with_example(0);
+    app.front.browser = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("Emulator").click();
+    h.run();
+    h.get_by_label("Virtual drive").click();
+    h.run();
+    h.get_by_label("hard disk").click();
+    h.run();
+    h.get_by_label("Download RustEmu8086 for the desktop");
+    assert!(h.query_by_label("create new hard disk").is_none());
+}
+
+/// Real operating systems in the GUI: the run loop keeps going while they idle in HLT (the timer
+/// wakes them), keys typed in the screen arrive. Skipped without the images.
+#[test]
+fn operating_systems_run_in_the_emulator() {
+    use rustemu_ui::app::RunMode;
+    if let Some(image) = os_image("SVARDOS_IMG", "svardos/svdos-1.44M-disk-1.img") {
+        let mut h = boot_os_in_gui(image);
+        run_until_screen(&mut h, "Welcome to SvarDOS");
+        type_in_gui(&mut h, "\x1bver\r");
+        run_until_screen(&mut h, "SvarCOM shell");
+        run_until_screen(&mut h, "SvarCOM shell ver 2025.1\n\nA:\\>");
+        assert_eq!(h.state().run, RunMode::Running, "{}", h.state().status);
+        h.run_steps(4);
+        save(&mut h, "63_svardos");
+    }
+    if let Some(image) = os_image("FREEDOS_IMG", "freedos/x86BOOT.img") {
+        let mut h = boot_os_in_gui(image);
+        run_until_screen(&mut h, "Please select your language");
+        type_in_gui(&mut h, "1");
+        run_until_screen(&mut h, "Do you want to proceed [Y,N]?");
+        type_in_gui(&mut h, "n\r");
+        run_until_screen(&mut h, "has been aborted");
+        type_in_gui(&mut h, "cls\rver /r\r");
+        run_until_screen(&mut h, "[compiled May 13 2021]\nA:\\>");
+        assert_eq!(h.state().run, RunMode::Running, "{}", h.state().status);
+        h.run_steps(4);
+        save(&mut h, "65_freedos");
+    }
+    if let Some(disk) = os_image("FREEDOS_HD", "freedos/hd64.img") {
+        // FreeDOS installed on the hard disk boots without a floppy.
+        let mut h = harness(app_with_example(0));
+        h.run();
+        let disk = rustemu_core::disk::HardDisk::from_image(disk).unwrap();
+        h.state_mut().session.x86_mut().unwrap().attach_hard_disk(Some(disk));
+        h.state_mut().boot_from_hard_disk();
+        assert!(h.state().status.starts_with("Booted from the hard disk"), "{}", h.state().status);
+        h.state_mut().start_run();
+        run_until_screen(&mut h, "C:\\>");
+        type_in_gui(&mut h, "ver /r\r");
+        run_until_screen(&mut h, "[compiled May 13 2021]\nC:\\>");
+        h.run_steps(4);
+        save(&mut h, "66_freedos_hard_disk");
+    }
+    if let Some(image) = os_image("ELKS_IMG", "elks/fd1440-minix.img") {
+        let mut h = boot_os_in_gui(image);
+        run_until_screen(&mut h, "login:");
+        type_in_gui(&mut h, "root\runame -a\r");
+        run_until_screen(&mut h, "ibmpc i8086\n#");
+        assert_eq!(h.state().run, RunMode::Running, "{}", h.state().status);
+        h.run_steps(4);
+        save(&mut h, "64_elks");
+    }
+}
+
 #[test]
 fn reference_in_russian() {
     use rustemu_ui::reference::{Lang, Topic};
@@ -1975,4 +2168,34 @@ fn discard_drops_edits_and_other_workspace_keeps_them() {
     h.get_by_label("Discard").click();
     h.run_steps(2);
     assert_eq!(h.state().doc.text, saved, "the edits are gone, not marked saved");
+}
+
+#[test]
+fn last_step_window_shows_changes_and_why() {
+    let mut h = harness(app_with_example(0));
+    h.run();
+    h.state_mut().windows[Tool::LastStep] = true;
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Load the program").is_some(), "hint before emulate");
+    // Opened from the menu while the emulator is shown, as a user does: on top of it.
+    h.state_mut().windows[Tool::LastStep] = false;
+    h.state_mut().emulate();
+    h.run_steps(2);
+    // Step until an instruction changes a register (the first ones may only move IP).
+    for _ in 0..10 {
+        h.state_mut().single_step();
+        if h.state().session.last_step(false).is_some_and(|s| !s.regs.is_empty()) {
+            break;
+        }
+    }
+    h.state_mut().windows[Tool::LastStep] = true;
+    h.run_steps(2);
+    let step = h.state().session.last_step(false).unwrap();
+    assert!(h.query_all_by_label_contains(&step.text).next().is_some(), "instruction {}", step.text);
+    let r = &step.regs[0];
+    assert!(h.query_all_by_label_contains(&format!("{:04X}h → {:04X}h", r.before, r.after)).next().is_some());
+    h.get_by_label("why did this happen?").click();
+    h.run_steps(2);
+    assert!(h.query_all_by_label_contains(&step.why()[0]).next().is_some(), "explanation shown");
+    save(&mut h, "62_last_step_desktop");
 }

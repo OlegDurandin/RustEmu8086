@@ -307,3 +307,65 @@ fn lesson_19_boots_from_the_floppy() {
     assert!(screen.contains("Loading kernel...") && screen.contains("Kernel started from the floppy!"), "{screen}");
     assert_eq!(s.x86().unwrap().cpu.cs(), 0x0800);
 }
+
+/// Lesson 31: a FAT12 floppy built here (a 1.44 MB BPB, a volume label, two files, a directory and
+/// a deleted entry in the root directory at sector 19); the programs print its BPB, where the
+/// root directory is (sector 19 = cylinder 0, head 1, sector 2) and the files.
+#[test]
+fn lesson_31_reads_the_boot_sector_and_the_root_directory() {
+    let Some(course) = course() else { return };
+    let programs = course.join("programs");
+    let mut floppy = vec![0u8; 1_474_560];
+    let boot = &mut floppy[..512];
+    boot[3..11].copy_from_slice(b"LESSON31");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1;
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    boot[16] = 2;
+    boot[17..19].copy_from_slice(&224u16.to_le_bytes());
+    boot[19..21].copy_from_slice(&2880u16.to_le_bytes());
+    boot[22..24].copy_from_slice(&9u16.to_le_bytes());
+    boot[24..26].copy_from_slice(&18u16.to_le_bytes());
+    boot[26..28].copy_from_slice(&2u16.to_le_bytes());
+    boot[43..54].copy_from_slice(b"COURSE DISK");
+    boot[54..62].copy_from_slice(b"FAT12   ");
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+    let entries: [(&[u8; 11], u8, u32); 5] = [
+        (b"COURSE DISK", 0x08, 0),
+        (b"KERNEL  SYS", 0x07, 46_220),
+        (b"\xE5LD     TXT", 0x20, 10),
+        (b"COMMAND COM", 0x20, 87_654),
+        (b"FREEDOS    ", 0x10, 0),
+    ];
+    for (i, (name, attr, size)) in entries.iter().enumerate() {
+        let e = &mut floppy[19 * 512 + i * 32..19 * 512 + (i + 1) * 32];
+        e[..11].copy_from_slice(*name);
+        e[11] = *attr;
+        e[28..32].copy_from_slice(&size.to_le_bytes());
+    }
+    let run = |name: &str| {
+        let mut s = Session::new();
+        s.load_path(&programs.join(name)).unwrap();
+        s.x86_mut().unwrap().floppies[0] = floppy.clone();
+        assert_eq!(s.x86_mut().unwrap().run(10_000_000), Event::Terminated(0));
+        String::from_utf8_lossy(s.x86().unwrap().output.bytes()).into_owned()
+    };
+    let info = run("31_bootinfo.asm");
+    for want in [
+        "OEM name:            LESSON31",
+        "Root entries:        224",
+        "Volume label:        COURSE DISK",
+        "Root at sector:      19",
+        "Root sectors:        14",
+        "Data at sector:      33",
+        "Sector 19 = cylinder 0, head 1, sector 2",
+    ] {
+        assert!(info.contains(want), "no {want:?} in\n{info}");
+    }
+    let dir = run("31_rootdir.asm");
+    for want in ["KERNEL   SYS  46220", "COMMAND  COM  87654", "FREEDOS       <DIR>", "Files: 3"] {
+        assert!(dir.contains(want), "no {want:?} in\n{dir}");
+    }
+    assert!(!dir.contains("COURSE") && !dir.contains("LD "), "{dir}");
+}

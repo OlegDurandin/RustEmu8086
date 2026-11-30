@@ -170,6 +170,9 @@ impl Target for Machine {
             b.record(Resource::DriveBytes, d.used());
             b.record(Resource::DriveEntries, d.files().count() + d.dirs().count());
         }
+        if let Some(d) = &self.hard_disk {
+            b.record(Resource::DiskBytes, d.data.len());
+        }
         b
     }
 
@@ -242,7 +245,7 @@ impl Target for Machine {
     }
 
     fn has_pending_input(&self) -> bool {
-        !self.sys.keys.is_empty()
+        Machine::has_pending_input(self)
     }
 
     fn push_char(&mut self, c: u8) {

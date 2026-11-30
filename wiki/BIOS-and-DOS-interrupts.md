@@ -103,9 +103,9 @@ File functions work in a sandbox (drive C:):
 | 20h | terminate the program |
 | 11h | equipment list (number of floppy drives) |
 | 12h | memory size |
-| 13h | floppies: 00h reset, 02h read, 03h write sectors, 08h parameters; DL = 0..3 is FLOPPY_0…FLOPPY_3 |
+| 13h | disks: 00h reset, 01h status, 02h read, 03h write, 04h verify sectors, 08h parameters, 15h drive type, 16h change line (a swapped floppy); DL = 0..3 is FLOPPY_0…FLOPPY_3, DL = 80h the hard disk (CHS, no LBA extensions) |
 | 15h | 86h — wait CX:DX microseconds (real time) |
-| 19h | reboot — terminates the program |
+| 19h | reboot — terminates the program; after booting from a floppy boots it again |
 | 1Ah | 00h tick counter, 02h time, 04h date (BCD) |
 | 33h | mouse: 00h reset, 01h / 02h show / hide the cursor, 03h position and buttons, 04h set the cursor |
 
@@ -129,3 +129,8 @@ A boot loader and a kernel on one floppy:
    (breakpoints, the current line); the code read from the floppy (the kernel) is in the disassembly.
 
 The Emu8086 *micro-os* example (**more examples...**: *micro-os_loader*, *micro-os_kernel*) works the same way.
+
+**A real operating system.** *Boot from virtual floppy* starts the machine as a PC/XT for an operating system:
+the interrupt controller 8259, the timer 8253, the keyboard with IRQ1, the CMOS clock; `HLT` with IF = 1 waits for
+an interrupt and INT 19h boots the floppy again. FreeDOS, SvarDOS and ELKS (Linux for the 8086) run — see
+[Operating systems](Operating-systems).

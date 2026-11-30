@@ -71,7 +71,8 @@ mod tests {
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut chars = Default::default();
-        for krate in std::fs::read_dir(root.join("crates")).unwrap().flatten() {
+        // Folders only: Finder leaves a .DS_Store next to them.
+        for krate in std::fs::read_dir(root.join("crates")).unwrap().flatten().filter(|e| e.path().is_dir()) {
             walk(&krate.path().join("src"), &mut chars);
         }
         walk(&root.join("examples"), &mut chars);

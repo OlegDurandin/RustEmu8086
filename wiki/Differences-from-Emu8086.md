@@ -28,6 +28,9 @@ FASM syntax. Below is where programs still diverge.
   in the main window that do not overlap (see [Debugging](Debugging#panels-and-windows)).
 - **Floppies** FLOPPY_0…FLOPPY_3 are kept in memory, not as files; images are loaded and saved through *virtual
   drive*, and Emu8086 `FLOPPY_n` images work.
+- **Booting from a floppy runs a real OS**: the PC/XT interrupt controller, timer, keyboard IRQ and CMOS; `HLT`
+  (IF = 1) waits for an interrupt, INT 19h reboots. A hard disk (drive 80h) can be attached. FreeDOS (installed
+  onto the hard disk), SvarDOS and ELKS run (see [Operating systems](Operating-systems)).
 - **Save the emulator's state** keeps a snapshot in memory until the app is closed.
 - **DOS files are sandboxed.** On the Mac drive C: is the folder `~/Documents/RustEmu8086/vdrive/C` (like
   `vdrive\C` in Emu8086; **options** can choose the program's folder instead), in the browser — a drive in browser

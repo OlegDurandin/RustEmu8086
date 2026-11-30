@@ -31,6 +31,11 @@ const HISTORY_DEPTH: usize =
 pub const HISTORY_BYTES: usize =
     rustemu_target::resources::ResourceBudget::limit(rustemu_target::resources::Resource::HistoryBytes);
 
+/// The name of BIOS drive `drive` in messages: FLOPPY_n or the hard disk.
+pub fn drive_name(drive: u8) -> String {
+    if drive & 0x80 != 0 { "the hard disk".into() } else { format!("FLOPPY_{drive}") }
+}
+
 /// Everything on the bus except the CPU.
 pub struct System {
     /// The 1 MiB of memory (RAM, video memory, BIOS data area and ROM stubs).
@@ -39,8 +44,17 @@ pub struct System {
     pub dev: Devices,
     /// Keyboard buffer: (scan code << 8) | ASCII.
     pub keys: VecDeque<u16>,
-    /// Hardware interrupts waiting for the CPU (IRQ0 of the timer: vector 08h).
+    /// Hardware interrupts waiting for the CPU (IRQ0 of the timer: vector 08h), when there is no
+    /// [`System::hw`].
     pub irq: VecDeque<u8>,
+    /// The PC/XT hardware of an operating system booted from a floppy (interrupt controller,
+    /// timer, keyboard IRQ, CMOS); `None` for programs, which see Emu8086's ports.
+    pub hw: Option<crate::pc::PcHardware>,
+    /// The interrupt and port trace and its breakpoints ([`crate::trace`]).
+    pub trace: crate::trace::Trace,
+    /// The instruction being executed, for trace entries of its port accesses and IRQs (kept
+    /// up to date only while recording).
+    pub(crate) trace_at: crate::trace::TraceEntry,
     /// The 8087 coprocessor.
     pub fpu: crate::fpu::Fpu,
     /// Port I/O, an accepted IRQ, a BIOS/DOS service or an 8087 instruction happened (see
@@ -58,29 +72,86 @@ impl Bus for System {
         self.mem.write8(a, v)
     }
     fn port_in8(&mut self, p: u16) -> u8 {
-        self.touched = true;
-        self.dev.input8(p)
+        let v = self.input8(p);
+        if self.trace.sees_ports() {
+            self.trace.port(p, v as u16, false, false, self.trace_at);
+        }
+        v
     }
     fn port_out8(&mut self, p: u16, v: u8) {
-        self.touched = true;
-        self.dev.output8(p, v)
+        if self.trace.sees_ports() {
+            self.trace.port(p, v as u16, false, true, self.trace_at);
+        }
+        self.output8(p, v);
     }
     fn port_in16(&mut self, p: u16) -> u16 {
-        self.touched = true;
-        self.dev.input16(p)
+        let v = if self.hw.is_some() {
+            self.input8(p) as u16 | ((self.input8(p.wrapping_add(1)) as u16) << 8)
+        } else {
+            self.touched = true;
+            self.dev.input16(p)
+        };
+        if self.trace.sees_ports() {
+            self.trace.port(p, v, true, false, self.trace_at);
+        }
+        v
     }
     fn port_out16(&mut self, p: u16, v: u16) {
+        if self.trace.sees_ports() {
+            self.trace.port(p, v, true, true, self.trace_at);
+        }
+        if self.hw.as_ref().is_some_and(|_| crate::pc::PcHardware::owns(p)) {
+            self.output8(p, v as u8);
+            self.output8(p.wrapping_add(1), (v >> 8) as u8);
+            return;
+        }
         self.touched = true;
         self.dev.output16(p, v)
     }
     fn take_irq(&mut self) -> Option<u8> {
-        let v = self.irq.pop_front();
+        let v = match &mut self.hw {
+            Some(hw) => hw.pic.acknowledge(),
+            None => self.irq.pop_front(),
+        };
         self.touched |= v.is_some();
+        if let Some(vector) = v {
+            let at = self.trace_at;
+            self.trace.push(crate::trace::TraceEntry { kind: crate::trace::TraceKind::Irq { vector }, ..at });
+        }
         v
     }
     fn fpu(&mut self) -> Option<&mut crate::fpu::Fpu> {
         self.touched = true;
         Some(&mut self.fpu)
+    }
+}
+
+impl System {
+    /// IN of a byte: the PC hardware of a booted OS, or Emu8086's devices.
+    fn input8(&mut self, p: u16) -> u8 {
+        self.touched = true;
+        match &mut self.hw {
+            Some(hw) if crate::pc::PcHardware::owns(p) => hw.input8(p),
+            // No card answers: the bus floats high (an OS probing serial ports, network cards).
+            Some(_) if !Devices::is_device_port(p) => 0xFF,
+            _ => self.dev.input8(p),
+        }
+    }
+
+    /// OUT of a byte: the PC hardware of a booted OS, or Emu8086's devices.
+    fn output8(&mut self, p: u16, v: u8) {
+        self.touched = true;
+        match &mut self.hw {
+            Some(hw) if crate::pc::PcHardware::owns(p) => {
+                if let Some(at) = hw.output8(p, v) {
+                    // The CRT controller's cursor is what the screen shows (page 0).
+                    let cols = self.mem.read16(video::BDA + 0x4A).max(1);
+                    self.mem.write8(video::BDA + 0x50, (at % cols) as u8);
+                    self.mem.write8(video::BDA + 0x51, (at / cols) as u8);
+                }
+            }
+            _ => self.dev.output8(p, v),
+        }
     }
 }
 
@@ -257,6 +328,7 @@ impl History {
 struct SystemSnapshot {
     keys: VecDeque<u16>,
     irq: VecDeque<u8>,
+    hw: Option<crate::pc::PcHardware>,
     dev: DevicesSnapshot,
     dos: DosSnapshot,
     mouse: (u16, u16, u16),
@@ -285,6 +357,8 @@ pub struct MachineState {
     mouse: (u16, u16, u16),
     mouse_visible: bool,
     floppies: Vec<Vec<u8>>,
+    hard_disk: Option<crate::disk::HardDisk>,
+    hw: Option<crate::pc::PcHardware>,
 }
 
 /// The emulated PC: the CPU, the bus (memory, ports, devices), BIOS/DOS services, breakpoints
@@ -322,9 +396,15 @@ pub struct Machine {
     /// Floppy disk images FLOPPY_0..FLOPPY_3 for INT 13h (drives A:, B:, ...; DL = 0..3), 1.44 MB
     /// geometry. There is always at least one drive; an empty image reads as unformatted.
     pub floppies: Vec<Vec<u8>>,
+    /// A floppy image was replaced since the OS last asked (INT 13h/16h, the change line).
+    pub(crate) floppy_changed: [bool; MAX_FLOPPIES],
+    /// The hard disk (INT 13h drive 80h), if one is attached ([`Machine::attach_hard_disk`]).
+    pub hard_disk: Option<crate::disk::HardDisk>,
     /// Deliver IRQ0 (INT 08h -> INT 1Ch) on timer ticks. When off, the BIOS tick count at
     /// 0040:006C is still advanced.
     pub timer_irq: bool,
+    /// Why the last run stopped at a trace breakpoint ([`Machine::take_break_reason`]).
+    break_reason: Option<String>,
     /// The last step entered a hardware interrupt handler ([`rustemu_target::Target::interrupted`]).
     pub(crate) interrupted: bool,
     /// Timer source: `None` = host clock (18.2 Hz), `Some(n)` = one tick every `n` instructions.
@@ -357,6 +437,9 @@ impl Machine {
                 dev: Devices::new(),
                 keys: VecDeque::new(),
                 irq: VecDeque::new(),
+                hw: None,
+                trace: Default::default(),
+                trace_at: crate::trace::TraceEntry::EMPTY,
                 // ... and the 8087 coprocessor (the ESC instructions).
                 fpu: crate::fpu::Fpu::new(),
                 touched: false,
@@ -375,8 +458,11 @@ impl Machine {
             mouse: (0, 0, 0),
             mouse_visible: false,
             floppies: vec![Vec::new()],
+            floppy_changed: [false; MAX_FLOPPIES],
+            hard_disk: None,
             timer_irq: false,
             interrupted: false,
+            break_reason: None,
             instructions_per_tick: None,
             tick_instr: 0,
             tick_time: None,
@@ -443,6 +529,7 @@ impl Machine {
         self.output.clear();
         self.log.clear();
         self.terminated = None;
+        self.sys.hw = None;
         self.history.clear();
         self.history_barrier = false;
         self.floppy_journal = None;
@@ -486,6 +573,7 @@ impl Machine {
         // Equipment: video 80x25 colour, floppy drives (bits 7-6 = drives - 1).
         let drives = self.floppies.len().clamp(1, MAX_FLOPPIES) as u16;
         mem.write16(video::BDA + 0x10, 0x0021 | ((drives - 1) << 6));
+        mem.write8(video::BDA + 0x75, self.hard_disk.is_some() as u8);
         mem.write16(video::BDA + 0x13, 640);
         mem.write16(video::BDA + 0x1A, 0x1E);
         mem.write16(video::BDA + 0x1C, 0x1E);
@@ -668,7 +756,13 @@ impl Machine {
     // ---- keyboard -------------------------------------------------------------
 
     /// Puts a key into the BIOS keyboard buffer: scan code and ASCII (at most 64 waiting keys).
+    /// A booted OS gets it from the keyboard instead: scan codes with IRQ1 (see [`crate::pc`]).
     pub fn push_key(&mut self, scan: u8, ascii: u8) {
+        if let Some(hw) = &mut self.sys.hw {
+            hw.keyboard.type_key(scan, ascii);
+            hw.update_keyboard();
+            return;
+        }
         if self.sys.keys.len() < 64 {
             self.sys.keys.push_back(((scan as u16) << 8) | ascii as u16);
         }
@@ -687,6 +781,74 @@ impl Machine {
         self.dos.waiting
     }
 
+    /// Keys typed and not yet taken: in the BIOS buffer, or still in the keyboard of a booted OS.
+    pub fn has_pending_input(&self) -> bool {
+        !self.sys.keys.is_empty() || self.sys.hw.as_ref().is_some_and(|hw| hw.keyboard.has_pending())
+    }
+
+    /// An operating system booted from a floppy runs here (see [`Machine::boot_os`]).
+    pub fn is_booted_os(&self) -> bool {
+        self.sys.hw.is_some()
+    }
+
+    /// The CPU executed HLT and waits for an interrupt (a booted OS idles so).
+    pub fn is_idle(&self) -> bool {
+        self.sys.hw.is_some() && self.cpu.halted && self.cpu.flags & flags::IF != 0
+    }
+
+    /// A hardware interrupt the CPU takes before the next instruction (interrupts enabled).
+    fn irq_ready(&self) -> bool {
+        self.cpu.flags & flags::IF != 0
+            && match &self.sys.hw {
+                Some(hw) => hw.pic.pending().is_some(),
+                None => !self.sys.irq.is_empty(),
+            }
+    }
+
+    /// An operating system was booted from floppy `drive` (sector 1 is loaded at 0000:7C00): it
+    /// gets the PC/XT hardware ([`crate::pc`]: interrupt controller, timer with IRQ0, keyboard
+    /// with IRQ1, CMOS), HLT waits for an interrupt instead of ending the program, and INT 19h
+    /// boots the floppy again. Loading a program ([`Machine::reset`]) ends it.
+    pub fn boot_os(&mut self, drive: u8) {
+        let mut hw = crate::pc::PcHardware::new(drive);
+        hw.fixed_time = self.fixed_time;
+        hw.has_hard_disk = self.hard_disk.is_some();
+        self.sys.hw = Some(hw);
+        // The reset vector (JMP FFFF:0000) reboots too: BOP 19h before the HLT loop.
+        self.sys.mem.load(linear(ROM_SEG, 0xE05B), &[0x0F, 0xFF, 0x19, 0xF4, 0xEB, 0xFD]);
+    }
+
+    /// The boot sector of BIOS drive `drive` (0..3 floppies, 80h the hard disk).
+    pub fn boot_sector(&self, drive: u8) -> Result<Vec<u8>, String> {
+        let name = drive_name(drive);
+        let image = if drive == 0x80 {
+            self.hard_disk.as_ref().map(|d| &d.data[..]).ok_or("there is no hard disk")?
+        } else {
+            self.floppies.get(drive as usize).map(|f| &f[..]).ok_or(format!("there is no {name}"))?
+        };
+        if image.len() < 512 {
+            return Err(format!("{name} is empty"));
+        }
+        Ok(image[..512].to_vec())
+    }
+
+    /// INT 19h, a jump to the reset vector or a reset through the keyboard controller in a
+    /// booted OS: a cold boot from the same drive.
+    pub(crate) fn reboot(&mut self) -> Event {
+        let drive = self.sys.hw.as_ref().map_or(0, |hw| hw.boot_drive);
+        let sector = match self.boot_sector(drive) {
+            Ok(s) => s,
+            Err(e) => return Event::Error(format!("reboot: {e}")),
+        };
+        if let Err(e) = self.load_boot(&sector) {
+            return Event::Error(e);
+        }
+        self.cpu.regs[cpu::DX] = drive as u16;
+        self.boot_os(drive);
+        self.log.push(format!("Reboot from {}", drive_name(drive)));
+        Event::Continue
+    }
+
     // ---- execution --------------------------------------------------------------
 
     /// Whether `addr` lies in BIOS ROM (stubs and ROM routines). Code there runs within one step.
@@ -697,6 +859,7 @@ impl Machine {
     /// Executes one instruction. Calls into BIOS/DOS stubs complete within the same step.
     pub fn step(&mut self) -> Event {
         let ev = self.step_cpu();
+        self.sys.trace.port_hit = None;
         self.sys.dev.tick(1);
         self.timer(1);
         ev
@@ -704,6 +867,22 @@ impl Machine {
 
     /// Advances the system timer after `instructions` executed instructions.
     fn timer(&mut self, instructions: u64) {
+        if self.sys.hw.is_some() {
+            // A booted OS: the 8253 counts 1.19 MHz; IRQ0 at the rate it programmed.
+            let clocks = match self.instructions_per_tick {
+                Some(n) => instructions as f64 * 65536.0 / n.max(1) as f64,
+                None => {
+                    let now = web_time::Instant::now();
+                    let last = self.tick_time.replace(now).unwrap_or(now);
+                    // Long pauses (debugger stopped) do not produce a burst of time.
+                    now.duration_since(last).as_secs_f64().min(0.5) * crate::pc::PIT_HZ
+                }
+            };
+            if let Some(hw) = &mut self.sys.hw {
+                hw.advance(clocks);
+            }
+            return;
+        }
         let ticks = match self.instructions_per_tick {
             Some(n) => {
                 self.tick_instr += instructions;
@@ -851,7 +1030,7 @@ impl Machine {
     /// hardware IRQs and code in the BIOS segment do.
     fn may_touch_system(&self) -> bool {
         let c = &self.cpu;
-        if c.cs() == ROM_SEG || c.flags & flags::TF != 0 || (c.flags & flags::IF != 0 && !self.sys.irq.is_empty()) {
+        if c.cs() == ROM_SEG || c.flags & flags::TF != 0 || self.irq_ready() {
             return true;
         }
         let pc = c.pc();
@@ -871,6 +1050,7 @@ impl Machine {
         SystemSnapshot {
             keys: self.sys.keys.clone(),
             irq: self.sys.irq.clone(),
+            hw: self.sys.hw.clone(),
             dev: self.sys.dev.begin_snapshot(),
             dos: self.dos.snapshot(),
             mouse: self.mouse,
@@ -895,6 +1075,7 @@ impl Machine {
             && self.sys.fpu == s.fpu
             && self.sys.keys == s.keys
             && self.sys.irq == s.irq
+            && self.sys.hw == s.hw
             && s.dev.is_unchanged(&self.sys.dev)
             && self.dos.snapshot() == s.dos
             && self.mouse == s.mouse
@@ -903,10 +1084,95 @@ impl Machine {
     }
 
     fn step_inner(&mut self) -> Event {
+        if self.sys.trace.enabled {
+            self.trace_instruction();
+        }
+        let ev = self.step_cpu_once();
+        // The OS pulsed the CPU reset line through the keyboard controller (OUT 64h, FEh).
+        if self.sys.hw.as_ref().is_some_and(|hw| hw.reset_requested) {
+            return self.reboot();
+        }
+        ev
+    }
+
+    /// Recording the trace: the context of this instruction for its port accesses and IRQs,
+    /// and an `INT n` it is (BIOS code itself, in segment F000, is not traced).
+    fn trace_instruction(&mut self) {
+        let c = &self.cpu;
+        let at = crate::trace::TraceEntry {
+            instruction: c.instr_count,
+            cs: c.cs(),
+            ip: c.ip,
+            kind: crate::trace::TraceKind::Irq { vector: 0 },
+            regs: [c.regs[cpu::AX], c.regs[cpu::BX], c.regs[cpu::CX], c.regs[cpu::DX]],
+            ds_es: [c.sregs[cpu::DS], c.sregs[cpu::ES]],
+        };
+        self.sys.trace_at = at;
+        if let Some(vector) = self.int_at_pc() {
+            let ah = (self.cpu.regs[cpu::AX] >> 8) as u8;
+            let kind = crate::trace::TraceKind::Int { vector, ah, via_call: false, result: None };
+            self.sys.trace.push(crate::trace::TraceEntry { kind, ..at });
+        }
+    }
+
+    /// The vector of the `INT n` / `INT3` / `INTO` (with OF set) at CS:IP, outside the BIOS.
+    fn int_at_pc(&self) -> Option<u8> {
+        if self.cpu.cs() == ROM_SEG {
+            return None;
+        }
+        let pc = self.cpu.pc();
+        match self.sys.mem.read8(pc) {
+            0xCD => Some(self.sys.mem.read8((pc + 1) & 0xF_FFFF)),
+            0xCC => Some(3),
+            0xCE if self.cpu.flags & flags::OF != 0 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// An interrupt breakpoint for the instruction at CS:IP.
+    fn int_break_at_pc(&self) -> Option<crate::trace::IntBreak> {
+        let vector = self.int_at_pc()?;
+        self.sys.trace.int_break(vector, (self.cpu.regs[cpu::AX] >> 8) as u8)
+    }
+
+    /// A BIOS service `n` returned: its traced call gets AX and CF. Without one (an OS reached
+    /// the service by a far call to the old vector) a call is recorded, at the caller's return
+    /// address on the stack — unless an IRQ of this vector entered it.
+    fn trace_service(&mut self, n: u8, ss: u16, sp: u16) {
+        let (ax, cf) = (self.cpu.regs[cpu::AX], self.cpu.flags & flags::CF != 0);
+        if self.sys.trace.complete(n, ax, cf) {
+            return;
+        }
+        let irq = self.sys.trace.entries().last().is_some_and(|e| e.kind == crate::trace::TraceKind::Irq { vector: n });
+        if irq {
+            return;
+        }
+        let ip = self.sys.mem.read16(linear(ss, sp));
+        let cs = self.sys.mem.read16(linear(ss, sp.wrapping_add(2)));
+        let at = self.sys.trace_at;
+        let ah = (at.regs[0] >> 8) as u8;
+        let kind = crate::trace::TraceKind::Int { vector: n, ah, via_call: true, result: Some((ax, cf)) };
+        self.sys.trace.push(crate::trace::TraceEntry { cs, ip, kind, ..at });
+    }
+
+    /// Why the last [`Machine::run`] stopped with [`Event::Breakpoint`] when it was not an
+    /// address breakpoint: an interrupt or port breakpoint of the trace ("INT 13h AH=02").
+    pub fn take_break_reason(&mut self) -> Option<String> {
+        self.break_reason.take()
+    }
+
+    fn step_cpu_once(&mut self) -> Event {
         match self.cpu.step(&mut self.sys) {
             StepResult::Ok => Event::Continue,
-            StepResult::Halted if self.sys.irq.is_empty() => Event::Halted,
-            StepResult::Halted => Event::Continue,
+            StepResult::Halted if self.irq_ready() => Event::Continue,
+            // A booted OS idles until the timer or a key interrupts. On the host clock time has to
+            // pass (the caller runs again later); on the instruction clock halted steps count.
+            StepResult::Halted if self.is_idle() => match self.instructions_per_tick {
+                None => Event::Sleeping,
+                Some(_) => Event::Continue,
+            },
+            StepResult::Halted if self.sys.hw.is_none() && !self.sys.irq.is_empty() => Event::Continue,
+            StepResult::Halted => Event::Halted,
             StepResult::Bop(n) => self.service(n),
         }
     }
@@ -928,8 +1194,22 @@ impl Machine {
                 ev = Event::Breakpoint;
                 break;
             }
+            if done > 0
+                && !self.sys.trace.int_breaks.is_empty()
+                && let Some(b) = self.int_break_at_pc()
+            {
+                let ah = b.ah.map(|a| format!(" AH={a:02X}h")).unwrap_or_default();
+                self.break_reason = Some(format!("INT {:02X}h{ah}", b.vector));
+                ev = Event::Breakpoint;
+                break;
+            }
             let e = self.step_cpu();
             done += 1;
+            if let Some((port, out)) = self.sys.trace.port_hit.take() {
+                self.break_reason = Some(format!("{} port {port:04X}h", if out { "OUT to" } else { "IN from" }));
+                ev = if e == Event::Continue { Event::Breakpoint } else { e };
+                break;
+            }
             pending += 1;
             if pending == SLICE {
                 self.sys.dev.tick(pending);
@@ -966,6 +1246,7 @@ impl Machine {
                     let sys = *sys;
                     self.sys.keys = sys.keys;
                     self.sys.irq = sys.irq;
+                    self.sys.hw = sys.hw;
                     self.sys.fpu = sys.fpu;
                     self.sys.dev.restore(sys.dev);
                     self.dos.restore(sys.dos);
@@ -973,7 +1254,13 @@ impl Machine {
                     self.mouse_visible = sys.mouse_visible;
                     self.wait_until = sys.wait_until;
                     for (d, i, value) in sys.floppy_undo.into_iter().rev() {
-                        self.floppies[d as usize][i] = value;
+                        match (d, &mut self.hard_disk) {
+                            (0x80, Some(hd)) => {
+                                hd.data[i] = value;
+                                hd.mark_dirty(i, 1);
+                            }
+                            _ => self.floppies[d as usize][i] = value,
+                        }
                     }
                     for (f, len) in self.floppies.iter_mut().zip(sys.floppy_lens) {
                         f.truncate(len);
@@ -1029,6 +1316,8 @@ impl Machine {
             mouse: self.mouse,
             mouse_visible: self.mouse_visible,
             floppies: self.floppies.clone(),
+            hard_disk: self.hard_disk.clone(),
+            hw: self.sys.hw.clone(),
         }
     }
 
@@ -1050,6 +1339,8 @@ impl Machine {
         self.mouse = s.mouse;
         self.mouse_visible = s.mouse_visible;
         self.floppies = s.floppies;
+        self.hard_disk = s.hard_disk;
+        self.sys.hw = s.hw;
         self.update_equipment();
         self.wait_until = None;
         self.history.clear();
@@ -1068,12 +1359,38 @@ impl Machine {
         Some(self.floppies.len() - 1)
     }
 
-    /// Keeps the number of floppy drives in the BIOS equipment word (0040:0010, bits 7-6).
+    /// Keeps the number of floppy drives in the BIOS equipment word (0040:0010, bits 7-6) and
+    /// the number of hard disks (0040:0075).
     fn update_equipment(&mut self) {
         let drives = self.floppies.len().clamp(1, MAX_FLOPPIES) as u16;
         let a = video::BDA + 0x10;
         let w = self.sys.mem.read16(a);
         self.sys.mem.write16(a, (w & !0x00C0) | 0x0001 | ((drives - 1) << 6));
+        self.sys.mem.write8(video::BDA + 0x75, self.hard_disk.is_some() as u8);
+    }
+
+    /// Puts a disk image into floppy drive `drive` (padded to 1.44 MB): the OS sees the change
+    /// line (INT 13h/16h), as when a diskette is swapped.
+    pub fn insert_floppy(&mut self, drive: usize, mut image: Vec<u8>) -> Result<(), String> {
+        if drive >= self.floppies.len() {
+            return Err(format!("there is no FLOPPY_{drive}"));
+        }
+        if image.len() > FLOPPY_SIZE {
+            return Err(format!("a floppy image is at most {FLOPPY_SIZE} bytes (1.44 MB)"));
+        }
+        image.resize(FLOPPY_SIZE, 0);
+        self.floppies[drive] = image;
+        self.floppy_changed[drive] = true;
+        // A swap cannot be undone by step back.
+        self.history.clear();
+        Ok(())
+    }
+
+    /// Attaches a hard disk (INT 13h drive 80h) or removes it (`None`).
+    pub fn attach_hard_disk(&mut self, disk: Option<crate::disk::HardDisk>) {
+        self.hard_disk = disk;
+        self.history.clear();
+        self.update_equipment();
     }
 
     pub(crate) fn mark_history_barrier(&mut self) {
@@ -1091,6 +1408,8 @@ impl Machine {
         let r = match n {
             0x00 => Svc::Stop(Event::Error("divide error (division by zero or overflow)".into())),
             0x03 => Svc::Stop(Event::Breakpoint),
+            0x09 if self.sys.hw.is_some() => self.int09(),
+            0x19 if self.sys.hw.is_some() => return self.reboot(),
             0x05 | 0x08 | 0x1C | 0x01 | 0x04 => Svc::Ret,
             0x10 => self.int10(),
             0x11 => {
@@ -1118,6 +1437,9 @@ impl Machine {
         match r {
             Svc::Ret => {
                 self.dos.waiting = false;
+                if self.sys.trace.enabled {
+                    self.trace_service(n, ss, sp);
+                }
                 let f = self.sys.mem.read16(fl_addr);
                 let nf = (f & !flags::STATUS) | (self.cpu.flags & flags::STATUS);
                 self.sys.mem.write16(fl_addr, nf);
@@ -1125,6 +1447,10 @@ impl Machine {
             }
             Svc::Block => {
                 self.dos.waiting = true;
+                // A booted OS gets keys with IRQ1: the BIOS waits with interrupts enabled.
+                if self.sys.hw.is_some() {
+                    self.cpu.flags |= flags::IF;
+                }
                 self.cpu.ip = self.cpu.ip.wrapping_sub(3);
                 Event::WaitingInput
             }
@@ -1206,6 +1532,135 @@ mod irq_step_tests {
                 assert_eq!(m.cpu.regs[cpu::AX], 0x1234);
             }
         }
+    }
+
+    /// HLT ends a program, but a booted OS idles with it until an interrupt: the timer (IRQ0
+    /// through the ROM INT 08h) or a key (IRQ1, the BIOS INT 09h fills the keyboard buffer).
+    /// With interrupts disabled it still stops.
+    #[test]
+    fn hlt_in_a_booted_os_waits_for_interrupts() {
+        // STI or CLI; HLT; MOV AX,1234h; HLT
+        let image = |sti: bool| [if sti { 0xFB } else { 0xFA }, 0xF4, 0xB8, 0x34, 0x12, 0xF4];
+        let mut m = Machine::new();
+        m.load_boot(&image(true)).unwrap();
+        assert_eq!(m.run(100), Event::Halted);
+        assert!(!m.is_booted_os());
+
+        m.load_boot(&image(true)).unwrap();
+        m.boot_os(0);
+        assert_eq!(m.run(100), Event::Sleeping);
+        assert!(m.is_idle() && !m.is_waiting_input());
+        m.push_char(b'X');
+        assert!(m.has_pending_input());
+        assert_eq!(m.run(1000), Event::Sleeping);
+        assert_eq!(m.cpu.regs[cpu::AX], 0x1234);
+        // Shift down, X down, X up, Shift up: one key in the buffer, Shift released.
+        assert_eq!(m.sys.keys, [0x2D58]);
+        assert!(!m.sys.hw.as_ref().unwrap().keyboard.has_pending());
+        assert_eq!(m.sys.mem.read8(video::BDA + 0x17), 0);
+        // A saved state keeps the hardware; a cold boot (loading a program) ends it.
+        let state = m.save_state();
+        m.load_boot(&image(true)).unwrap();
+        assert!(!m.is_booted_os());
+        m.restore_state(state);
+        assert!(m.is_booted_os());
+
+        // On the instruction clock: 18.2 Hz IRQ0 every 1000 instructions, counted by INT 08h.
+        m.load_boot(&image(true)).unwrap();
+        m.boot_os(0);
+        m.instructions_per_tick = Some(1000);
+        assert_eq!(m.run(10_500), Event::Budget);
+        assert_eq!(m.sys.mem.read16(video::BDA + 0x6C), 10);
+        assert_eq!(m.sys.hw.as_ref().unwrap().pic.isr, 0);
+
+        m.load_boot(&image(false)).unwrap();
+        m.boot_os(0);
+        assert_eq!(m.run(100), Event::Halted);
+    }
+
+    /// Step back through the interrupts of a booted OS restores the interrupt controller, the
+    /// timer and the keyboard as they were before each step.
+    #[test]
+    fn step_back_restores_the_pc_hardware() {
+        let mut m = Machine::new();
+        m.load_boot(&[0xFB, 0xF4, 0xB8, 0x34, 0x12, 0xF4]).unwrap();
+        m.boot_os(0);
+        m.instructions_per_tick = Some(1000);
+        m.history_enabled = true;
+        // STI; HLT, then the key wakes it.
+        m.step();
+        m.step();
+        assert!(m.is_idle());
+        m.push_char(b'X');
+        let (cpu, hw) = (m.cpu.clone(), m.sys.hw.clone());
+        let mut steps = 0;
+        while m.cpu.regs[cpu::AX] != 0x1234 {
+            m.step();
+            steps += 1;
+            assert!(steps < 100);
+        }
+        assert_eq!(m.sys.keys, [0x2D58]);
+        for _ in 0..steps {
+            assert!(m.step_back());
+        }
+        assert_eq!(m.cpu, cpu);
+        let (now, before) = (m.sys.hw.as_ref().unwrap(), hw.as_ref().unwrap());
+        assert_eq!((now.pic.irr, now.pic.isr, &now.keyboard), (before.pic.irr, before.pic.isr, &before.keyboard));
+        assert!(m.sys.keys.is_empty());
+    }
+
+    /// The trace records INT calls with what the BIOS answered and port accesses; its
+    /// breakpoints stop before an INT and after a port access.
+    #[test]
+    fn trace_records_and_stops_on_interrupts_and_ports() {
+        use crate::trace::{IntBreak, TraceKind};
+        // MOV AH,0Eh; MOV AL,'A'; INT 10h; OUT 50h,AL; IN AL,51h; MOV AX,4C00h; INT 21h
+        let code = [0xB4, 0x0E, 0xB0, 0x41, 0xCD, 0x10, 0xE6, 0x50, 0xE4, 0x51, 0xB8, 0x00, 0x4C, 0xCD, 0x21];
+        let mut m = Machine::new();
+        m.load_com(&code).unwrap();
+        m.sys.trace.enabled = true;
+        assert_eq!(m.run(100), Event::Terminated(0));
+        let kinds: Vec<TraceKind> = m.sys.trace.entries().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds[..3],
+            [
+                TraceKind::Int { vector: 0x10, ah: 0x0E, via_call: false, result: Some((0x0E41, false)) },
+                TraceKind::Out { port: 0x50, value: 0x41, word: false },
+                TraceKind::In { port: 0x51, value: 0xFF, word: false },
+            ]
+        );
+        assert!(matches!(kinds[3], TraceKind::Int { vector: 0x21, ah: 0x4C, .. }));
+        assert_eq!(m.sys.trace.entries().next().unwrap().ip, 0x104);
+        assert_eq!(m.sys.trace.ints[&(0x10, 0x0E)], 1);
+
+        // Breakpoints: before INT 10h AH=0Eh, after IN from port 51h.
+        m.load_com(&code).unwrap();
+        m.sys.trace.int_breaks.push(IntBreak { vector: 0x10, ah: Some(0x0E) });
+        m.sys.trace.port_breaks.push(0x51);
+        assert_eq!(m.run(100), Event::Breakpoint);
+        assert_eq!(m.cpu.ip, 0x104);
+        assert_eq!(m.take_break_reason().as_deref(), Some("INT 10h AH=0Eh"));
+        assert_eq!(m.run(100), Event::Breakpoint);
+        assert_eq!(m.cpu.ip, 0x10A);
+        assert_eq!(m.take_break_reason().as_deref(), Some("IN from port 0051h"));
+        assert_eq!(m.run(100), Event::Terminated(0));
+    }
+
+    /// INT 19h in a booted OS boots the floppy again; in a program it ends the program.
+    #[test]
+    fn int19_reboots_a_booted_os() {
+        let mut m = Machine::new();
+        m.floppies[0] = vec![0; FLOPPY_SIZE];
+        m.floppies[0][..3].copy_from_slice(&[0x40, 0xCD, 0x19]); // INC AX; INT 19h
+        let sector = m.floppies[0][..512].to_vec();
+        m.load_boot(&sector).unwrap();
+        assert_eq!(m.run(10), Event::Terminated(0));
+        m.load_boot(&sector).unwrap();
+        m.boot_os(0);
+        assert_eq!(m.run(2), Event::Budget);
+        assert_eq!((m.cpu.ip, m.cpu.regs[cpu::AX]), (0x7C00, 0));
+        assert!(m.is_booted_os());
+        assert!(m.log.lines().any(|l| l.contains("Reboot from FLOPPY_0")));
     }
 
     #[test]

@@ -10,6 +10,7 @@ Resource usage** in either layout. Counters describe charged payload/capacity, n
 | Machine history, both CPUs | 2,000 instructions and 64 MiB including dynamic snapshots | Evict oldest, even a single oversized record; execution continues |
 | File layer, each run | 16 MiB written; 1,024 new host entries | DOS short write / error or MIPS syscall `-1`; existing files still open |
 | Shared memory drive, persistent | 2 MiB contents; 1,024 files and directories combined | Reject before mutation; batch MIPS sync is atomic |
+| Hard disk of a booted OS (desktop) | 504 MiB image (the CHS maximum: 1,024 × 16 × 63 sectors); a fixed size, writes never grow it | A larger image or size is refused before it is read or allocated |
 | MIPS file syscall | Read at most 64 KiB per call, write at most 16 MiB | Short read or controlled service error; validate before allocating |
 | Console and textual devices | 1 MiB retained per buffer | Drop oldest text; console/printer expose dropped-byte count |
 | MIPS random streams, machine | 4,096 stream IDs | Controlled syscall error; existing streams remain usable |

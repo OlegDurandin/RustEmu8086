@@ -123,6 +123,36 @@ impl Machine {
         Svc::Ret
     }
 
+    /// IRQ1 of a booted OS (see [`crate::pc`]): reads the scan code from the keyboard, keeps the
+    /// shift state in the BIOS data area, puts a typed key into the keyboard buffer, ends the
+    /// interrupt.
+    pub(crate) fn int09(&mut self) -> Svc {
+        let Some(hw) = &mut self.sys.hw else {
+            return Svc::Ret;
+        };
+        let b = hw.keyboard.read_data();
+        hw.pic.eoi();
+        hw.update_keyboard();
+        let bit = match b.code & 0x7F {
+            0x36 => 0x01,
+            0x2A => 0x02,
+            0x1D => 0x04,
+            0x38 => 0x08,
+            _ => 0,
+        };
+        let flags_at = video::BDA + 0x17;
+        if bit != 0 && b.code != 0xFA {
+            let f = self.sys.mem.read8(flags_at);
+            self.sys.mem.write8(flags_at, if b.code & 0x80 != 0 { f & !bit } else { f | bit });
+        }
+        if let (true, Some(ascii)) = (b.code < 0x80, b.ascii)
+            && self.sys.keys.len() < 64
+        {
+            self.sys.keys.push_back(((b.code as u16) << 8) | ascii as u16);
+        }
+        Svc::Ret
+    }
+
     pub(crate) fn int16(&mut self) -> Svc {
         match self.ah() {
             0x00 | 0x10 => match self.sys.keys.pop_front() {
@@ -209,78 +239,150 @@ impl Machine {
         Svc::Ret
     }
 
+    /// INT 13h: the floppies (DL = 0..3, 1.44 MB) and the hard disk (DL = 80h). Sector transfers
+    /// in CHS; no LBA extensions (41h fails, as on an XT BIOS).
     pub(crate) fn int13(&mut self) -> Svc {
         let ah = self.ah();
-        match ah {
-            0x00 => {
-                self.cpu.regs[AX] &= 0x00FF;
-                self.cpu.set_flag(flags::CF, false);
+        let dl = self.cpu.regs[DX] as u8;
+        let hard = dl & 0x80 != 0;
+        let present = if hard { dl == 0x80 && self.hard_disk.is_some() } else { (dl as usize) < self.floppies.len() };
+        let result: Result<(), u8> = match ah {
+            // Reset, recalibrate, seek, ready: nothing to wait for.
+            0x00 | 0x0C | 0x0D | 0x10 | 0x11 => Ok(()),
+            // Status of the last operation.
+            0x01 => {
+                self.set_al(0);
+                Ok(())
             }
-            0x02 | 0x03 => match self.disk_rw(ah == 3) {
-                Ok(n) => {
-                    self.cpu.regs[AX] = n as u16;
-                    self.cpu.set_flag(flags::CF, false);
-                }
-                Err(code) => {
-                    self.cpu.regs[AX] = (code as u16) << 8;
-                    self.cpu.set_flag(flags::CF, true);
-                }
-            },
-            0x08 if (self.cpu.regs[DX] as u8 as usize) < self.floppies.len() => {
+            0x02 | 0x03 => self.disk_rw(ah == 3).map(|n| self.set_al(n)),
+            // Verify: the sectors are there.
+            0x04 => self.disk_rw_check().map(|n| self.set_al(n)),
+            0x08 if !present => Err(if hard { 0x07 } else { 0x01 }),
+            0x08 if hard => {
+                let d = self.hard_disk.as_ref().expect("present");
+                let cyl = d.cylinders - 1;
+                self.cpu.regs[AX] = 0;
+                self.cpu.regs[CX] = ((cyl & 0xFF) << 8) | ((cyl >> 8) << 6) | d.sectors as u16;
+                self.cpu.regs[DX] = ((d.heads as u16 - 1) << 8) | 1;
+                Ok(())
+            }
+            0x08 => {
                 // 1.44M floppy geometry; DL = number of drives.
                 self.cpu.regs[AX] = 0;
                 self.cpu.regs[BX] = 0x0004;
                 self.cpu.regs[CX] = (79 << 8) | 18;
                 self.cpu.regs[DX] = (1 << 8) | self.floppies.len() as u16;
+                Ok(())
+            }
+            // Drive type: a floppy with change line, or a fixed disk with its size in sectors.
+            0x15 if !present => {
+                self.cpu.regs[AX] &= 0x00FF;
+                Ok(())
+            }
+            0x15 if hard => {
+                let n = self.hard_disk.as_ref().expect("present").total_sectors();
+                self.cpu.regs[CX] = (n >> 16) as u16;
+                self.cpu.regs[DX] = n as u16;
+                self.cpu.regs[AX] = 0x0300 | (self.cpu.regs[AX] & 0xFF);
+                Ok(())
+            }
+            0x15 => {
+                self.cpu.regs[AX] = 0x0200 | (self.cpu.regs[AX] & 0xFF);
+                Ok(())
+            }
+            // Change line: the diskette was swapped. As on the drive, it stays up until the head
+            // moves (a reset, seek, read or write of this drive).
+            0x16 if !hard && present => {
+                if self.floppy_changed[dl as usize] {
+                    Err(0x06)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(0x01),
+        };
+        if !hard && present && matches!(ah, 0x00 | 0x02 | 0x03 | 0x04 | 0x0C) && result.is_ok() {
+            self.floppy_changed[dl as usize] = false;
+        }
+        match result {
+            Ok(()) => {
+                if ah != 0x15 {
+                    self.cpu.regs[AX] &= 0x00FF;
+                }
                 self.cpu.set_flag(flags::CF, false);
             }
-            _ => {
-                self.cpu.regs[AX] = 0x0100;
+            Err(code) => {
+                self.cpu.regs[AX] = (code as u16) << 8 | (self.cpu.regs[AX] & 0xFF);
+                if matches!(ah, 0x02..=0x04) {
+                    self.cpu.regs[AX] &= 0xFF00;
+                }
                 self.cpu.set_flag(flags::CF, true);
             }
         }
         Svc::Ret
     }
 
-    /// Floppy sector transfer with the image of drive DL in `self.floppies` (CHS 80/2/18).
-    fn disk_rw(&mut self, write: bool) -> Result<u8, u8> {
+    /// Drive DL, the byte offset of CH/CL/DH and the byte count of AL sectors; error codes of the
+    /// BIOS (80h no drive, 04h sector not found).
+    fn disk_place(&self) -> Result<(u8, usize, usize), u8> {
         let r = self.cpu.regs;
         let count = r[AX] as u8 as usize;
         let cyl = ((r[CX] >> 8) | ((r[CX] & 0xC0) << 2)) as usize;
         let sector = (r[CX] & 0x3F) as usize;
         let head = (r[DX] >> 8) as usize;
-        let drive = r[DX] as u8 as usize;
-        if drive >= self.floppies.len() {
-            // Timeout: no such drive.
-            return Err(0x80);
-        }
-        if count == 0 || cyl >= 80 || head >= 2 || !(1..=18).contains(&sector) {
+        let drive = r[DX] as u8;
+        let (start, size) = if drive == 0x80 {
+            let d = self.hard_disk.as_ref().ok_or(0x80u8)?;
+            (d.offset(cyl, head, sector).ok_or(0x04u8)?, d.data.len())
+        } else {
+            if drive as usize >= self.floppies.len() {
+                return Err(0x80);
+            }
+            if cyl >= 80 || head >= 2 || !(1..=18).contains(&sector) {
+                return Err(0x04);
+            }
+            (((cyl * 2 + head) * 18 + sector - 1) * 512, crate::machine::FLOPPY_SIZE)
+        };
+        if count == 0 || start + count * 512 > size {
             return Err(0x04);
         }
-        let lba = (cyl * 2 + head) * 18 + sector - 1;
-        let (es, bx) = (self.cpu.sregs[ES], r[BX]);
-        let floppy = &mut self.floppies[drive];
-        let need = (lba + count) * 512;
-        if need > crate::machine::FLOPPY_SIZE {
-            return Err(0x04);
+        Ok((drive, start, count * 512))
+    }
+
+    /// INT 13h/04h: the sectors exist. Returns the count.
+    fn disk_rw_check(&mut self) -> Result<u8, u8> {
+        self.disk_place().map(|(_, _, len)| (len / 512) as u8)
+    }
+
+    /// Sector transfer between ES:BX and the image of drive DL. Returns the sector count.
+    fn disk_rw(&mut self, write: bool) -> Result<u8, u8> {
+        let (drive, start, len) = self.disk_place()?;
+        let (es, bx) = (self.cpu.sregs[ES], self.cpu.regs[BX]);
+        if write && drive == 0x80 {
+            self.hard_disk.as_mut().expect("placed").mark_dirty(start, len);
         }
-        if floppy.len() < need {
-            floppy.resize(crate::machine::FLOPPY_SIZE, 0);
-        }
-        for i in 0..count * 512 {
+        let image = if drive == 0x80 {
+            &mut self.hard_disk.as_mut().expect("placed").data
+        } else {
+            let f = &mut self.floppies[drive as usize];
+            if f.len() < crate::machine::FLOPPY_SIZE {
+                f.resize(crate::machine::FLOPPY_SIZE, 0);
+            }
+            f
+        };
+        for i in 0..len {
             let a = linear(es, bx.wrapping_add(i as u16));
+            let at = start + i;
             if write {
-                let at = lba * 512 + i;
                 if let Some(journal) = &mut self.floppy_journal {
-                    journal.push((drive as u8, at, floppy[at]));
+                    journal.push((drive, at, image[at]));
                 }
-                floppy[at] = self.sys.mem.read8(a);
+                image[at] = self.sys.mem.read8(a);
             } else {
-                let v = floppy[lba * 512 + i];
-                self.sys.mem.write8(a, v);
+                self.sys.mem.write8(a, image[at]);
             }
         }
-        Ok(count as u8)
+        Ok((len / 512) as u8)
     }
 
     pub(crate) fn int33(&mut self) -> Svc {
@@ -309,4 +411,74 @@ impl Machine {
 
 fn bcd(v: u8) -> u8 {
     ((v / 10) << 4) | (v % 10)
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use crate::cpu::{AX, CX, DX, flags};
+    use crate::disk::HardDisk;
+    use crate::machine::{Event, Machine};
+
+    /// Runs `code` (a boot sector) until its HLT; history on.
+    fn run(m: &mut Machine, code: &[u8]) {
+        m.load_boot(code).unwrap();
+        m.history_enabled = true;
+        assert_eq!(m.run(1000), Event::Halted);
+    }
+
+    #[test]
+    fn hard_disk_parameters_read_write_and_step_back() {
+        let mut m = Machine::new();
+        m.attach_hard_disk(Some(HardDisk::new(32).unwrap()));
+        m.hard_disk.as_mut().unwrap().data[63 * 512] = 0x5A; // cylinder 0, head 1, sector 1
+        // AH=08 DL=80: parameters. Then read C0 H1 S1 to 0000:0600, write it to C64 H15 S63.
+        #[rustfmt::skip]
+        let code = [
+            0xB4, 0x08, 0xB2, 0x80, 0xCD, 0x13, 0x89, 0x0E, 0x00, 0x05, 0x89, 0x16, 0x02, 0x05, // params -> [500h]
+            0x31, 0xC0, 0x8E, 0xC0, 0xBB, 0x00, 0x06,                                     // ES:BX = 0:600
+            0xB8, 0x01, 0x02, 0xB9, 0x01, 0x00, 0xBA, 0x80, 0x01, 0xCD, 0x13,             // read 1 sector
+            0xB8, 0x01, 0x03, 0xB9, 0x3F, 0x40, 0xBA, 0x80, 0x0F, 0xCD, 0x13,             // write C64 S63 H15
+            0xF4,
+        ];
+        run(&mut m, &code);
+        // 65 cylinders: CH = 64, CL = 63; DH = 15 heads - 1, DL = 1 disk.
+        assert_eq!(m.sys.mem.read16(0x500), 0x403F);
+        assert_eq!(m.sys.mem.read16(0x502), 0x0F01);
+        assert_eq!(m.sys.mem.read8(0x600), 0x5A);
+        assert!(!m.cpu.flag(flags::CF));
+        let last = m.hard_disk.as_ref().unwrap().data.len() - 512;
+        assert_eq!(m.hard_disk.as_ref().unwrap().data[last], 0x5A);
+        // Step back over the write restores the disk.
+        assert!(m.step_back()); // HLT
+        assert!(m.step_back()); // INT 13h write
+        assert_eq!(m.hard_disk.as_ref().unwrap().data[last], 0);
+    }
+
+    #[test]
+    fn drive_types_and_the_change_line() {
+        let mut m = Machine::new();
+        m.attach_hard_disk(Some(HardDisk::new(32).unwrap()));
+        m.load_boot(&[0xF4]).unwrap();
+        let call = |m: &mut Machine, ax: u16, dl: u8| {
+            m.cpu.regs[AX] = ax;
+            m.cpu.regs[DX] = dl as u16;
+            m.cpu.regs[CX] = 0;
+            m.int13();
+            (m.cpu.regs[AX] >> 8, m.cpu.flag(flags::CF), m.cpu.regs[CX], m.cpu.regs[DX])
+        };
+        // A fixed disk of 65 * 16 * 63 sectors; a floppy with change line; no second hard disk.
+        assert_eq!(call(&mut m, 0x1500, 0x80), (3, false, 0x0000, 0xFFF0));
+        assert_eq!(call(&mut m, 0x1500, 0).0, 2);
+        assert!(call(&mut m, 0x0800, 0x81).1);
+        // Swapping the diskette raises the change line until the drive is accessed.
+        assert!(!call(&mut m, 0x1600, 0).1);
+        m.insert_floppy(0, vec![1; 512]).unwrap();
+        let (ah, cf, ..) = call(&mut m, 0x1600, 0);
+        assert_eq!((ah, cf), (6, true));
+        assert!(call(&mut m, 0x1600, 0).1);
+        call(&mut m, 0x0000, 0);
+        assert!(!call(&mut m, 0x1600, 0).1);
+        // No LBA extensions (an XT BIOS).
+        assert!(call(&mut m, 0x4100, 0x80).1);
+    }
 }
