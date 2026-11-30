@@ -349,6 +349,8 @@ fn bottom_buttons(app: &mut App, ui: &mut Ui) {
             ui.checkbox(&mut w[Tool::Breakpoints], "breakpoints");
             ui.checkbox(&mut w[Tool::Watch], "watch");
             ui.checkbox(&mut w[Tool::CallStack], "call stack");
+            ui.checkbox(&mut w[Tool::Trace], "interrupts & ports")
+                .on_hover_text("every INT with what the BIOS answered, IN/OUT, IRQs; breakpoints on them");
             ui.checkbox(&mut w[Tool::Devices], "virtual devices");
             ui.checkbox(&mut w[Tool::Log], "log");
         })

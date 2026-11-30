@@ -83,6 +83,8 @@ pub enum Tool {
     Bitmap,
     /// MARS's Digital Lab Sim: seven-segment displays, a hexadecimal keyboard, a counter (MIPS).
     DigitalLab,
+    /// The trace of interrupts, ports and IRQs, with breakpoints on them (8086).
+    Trace,
 }
 
 /// What a tool is, apart from its window and body.
@@ -101,7 +103,7 @@ struct Spec {
 
 impl Tool {
     /// Number of tools (the size of [`Windows`]).
-    pub const COUNT: usize = 34;
+    pub const COUNT: usize = 35;
 
     /// All tools; panels are placed in this order by the default layout, windows drawn in it.
     pub const ALL: [Tool; Tool::COUNT] = [
@@ -130,6 +132,7 @@ impl Tool {
         Tool::Drive,
         Tool::Breakpoints,
         Tool::CallStack,
+        Tool::Trace,
         // Floating in both layouts. The flags come before their analyser: "analyse" opens it.
         Tool::Flags,
         Tool::FlagAnalyser,
@@ -172,6 +175,7 @@ impl Tool {
             Tool::Drive => (Some("drive"), "drive C:", Some(Aside), true, false),
             Tool::Breakpoints => (Some("breakpoints"), "breakpoints", Some(Debug), false, true),
             Tool::CallStack => (Some("call_stack"), "call stack", Some(Debug), false, true),
+            Tool::Trace => (Some("trace"), "interrupts & ports", Some(Debug), true, true),
             Tool::Flags => (Some("flags"), "flags", None, false, true),
             Tool::FlagAnalyser => (Some("flag_analyser"), "lexical flag analyser", None, false, true),
             Tool::StopCondition => (Some("stop_condition"), "stop on condition", None, false, true),
@@ -259,6 +263,7 @@ impl Tool {
             Tool::Breakpoints => at("breakpoints", 700.0, 560.0).default_width(560.0),
             Tool::Watch => at("watch", 1060.0, 110.0).default_width(460.0),
             Tool::CallStack => at("call stack", 1060.0, 360.0).default_width(520.0),
+            Tool::Trace => at("interrupts & ports", 640.0, 300.0).default_size([780.0, 440.0]),
             Tool::Alu => at("ALU", 240.0, 600.0).default_width(520.0),
             Tool::LastStep => at("last step", 240.0, 440.0).default_width(520.0),
             Tool::Fpu => at("FPU", 760.0, 380.0).default_width(520.0),
@@ -321,6 +326,7 @@ pub fn tool_ui(app: &mut App, ui: &mut Ui, tool: Tool, host: &mut dyn Host) {
         Tool::Breakpoints => crate::debugger::breakpoints_ui(app, ui),
         Tool::StopCondition => crate::debugger::stop_condition_ui(app, ui),
         Tool::CallStack => crate::debugger::call_stack_ui(app, ui),
+        Tool::Trace => crate::trace_ui::trace_ui(app, ui),
         Tool::ValueViewer => crate::debugger::value_viewer_ui(app, ui),
         Tool::Alu => crate::units::alu_ui(app, ui),
         Tool::LastStep => crate::debugger::last_step_ui(app, ui),
@@ -429,7 +435,7 @@ impl Windows {
     }
 }
 
-const KEYS: [&str; 30] = [
+const KEYS: [&str; 31] = [
     "emulator",
     "screen",
     "source",
@@ -460,6 +466,7 @@ const KEYS: [&str; 30] = [
     "bitmap",
     "digital_lab",
     "last_step",
+    "trace",
 ];
 
 impl Serialize for Windows {

@@ -20,15 +20,17 @@ what the OS wrote.
 
 **virtual drive → hard disk** holds one hard disk (INT 13h drive 80h, drive C: of the OS):
 
-- **create new hard disk → 32 / 64 / 128 MB** — an empty disk (16 heads, 63 sectors per track); the OS partitions
-  and formats it;
-- **load hard disk image…** — an image file (up to 504 MB, the CHS limit); the geometry comes from its partition
+- **create new hard disk → 32 / 64 / 128 MB…** — an empty disk (16 heads, 63 sectors per track) in a new image
+  file you choose; the OS partitions and formats it;
+- **open hard disk image…** — an image file (up to 504 MB, the CHS limit); the geometry comes from its partition
   table, otherwise 16 heads and 63 sectors;
-- **save hard disk image…**, **remove hard disk**;
+- **save a copy as…**, **remove hard disk** (the file stays);
 - **boot from hard disk** — its master boot record goes to `0000:7C00`, DL = 80h.
 
-The disk is kept in memory like the floppies: save it to keep an installed system. A reboot (INT 19h) boots the
-drive the OS was booted from. Its size counts in **Options → Resource usage** (*hard disk*, at most 504 MiB).
+**The disk is its file**, as with a virtual machine: what the OS writes goes back into the image (only the changed
+sectors, every two seconds while running and at once when the emulation stops or the app quits), and the disk is
+attached again at the next start. The menu shows the file. A reboot (INT 19h) boots the drive the OS was booted
+from. Its size counts in **Options → Resource usage** (*hard disk*, at most 504 MiB).
 
 The hard disk is in the desktop app only: in the [web version](Web-version) the *hard disk* menu links to the
 download page (an image of hundreds of megabytes does not belong in a web page's memory).
@@ -42,7 +44,7 @@ download page (an image of hundreds of megabytes does not belong in a web page's
 4. *Insert diskette #2*: load `x86DSK01.img` into FLOPPY_0 and press a key; then `x86DSK02.img` … `x86DSK06.img`
    each time it asks for the next `FREEDOS.0nn` file. Wait for the request: a disk swapped too early makes the
    installer ask again for a file of the previous disk.
-5. *The installation of FreeDOS 1.4 has completed*: save the hard disk image, then **boot from hard disk** — the
+5. *The installation of FreeDOS 1.4 has completed*: the system is already in the disk's file; **boot from hard disk** — the
    `FDCONFIG.SYS` menu, FreeCOM, `C:\>`.
 
 In emulated time this takes a few minutes, most of it unpacking the archives of disks 3–6.
@@ -144,5 +146,14 @@ previous one, and the installer — rightly — asked for the file again.
   GUI does (`SLOW_AFTER=n` — step by step after the n-th swap), `ITICK=n` — the instruction clock.
 - Speed (CPU time, M-series): about 47 million instructions a second for programs, about 40 million for a booted OS
   (the timer reads the host clock every 128 instructions).
+
+## Watching an OS work
+
+**aux → interrupts & ports** in the emulator window (see [Debugging](Debugging#interrupts-and-ports)) records
+every `INT nn` with its registers and what the BIOS answered, port accesses and IRQs, and stops before a chosen
+interrupt (`INT 13h AH=02h`) or after an access to a port. Booting FreeDOS with it on shows the boot sector
+reading the root directory, the FAT and `KERNEL.SYS` sector by sector, then the kernel setting up the interrupt
+controller, the timer and the clock. Lesson 31 of the [course](https://github.com/OlegDurandin/rustemu-course)
+(*How DOS boots*) walks through it.
 
 See also: [BIOS and DOS interrupts](BIOS-and-DOS-interrupts), [Differences from Emu8086](Differences-from-Emu8086).

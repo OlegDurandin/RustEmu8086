@@ -50,6 +50,11 @@ pub struct System {
     /// The PC/XT hardware of an operating system booted from a floppy (interrupt controller,
     /// timer, keyboard IRQ, CMOS); `None` for programs, which see Emu8086's ports.
     pub hw: Option<crate::pc::PcHardware>,
+    /// The interrupt and port trace and its breakpoints ([`crate::trace`]).
+    pub trace: crate::trace::Trace,
+    /// The instruction being executed, for trace entries of its port accesses and IRQs (kept
+    /// up to date only while recording).
+    pub(crate) trace_at: crate::trace::TraceEntry,
     /// The 8087 coprocessor.
     pub fpu: crate::fpu::Fpu,
     /// Port I/O, an accepted IRQ, a BIOS/DOS service or an 8087 instruction happened (see
@@ -67,6 +72,63 @@ impl Bus for System {
         self.mem.write8(a, v)
     }
     fn port_in8(&mut self, p: u16) -> u8 {
+        let v = self.input8(p);
+        if self.trace.sees_ports() {
+            self.trace.port(p, v as u16, false, false, self.trace_at);
+        }
+        v
+    }
+    fn port_out8(&mut self, p: u16, v: u8) {
+        if self.trace.sees_ports() {
+            self.trace.port(p, v as u16, false, true, self.trace_at);
+        }
+        self.output8(p, v);
+    }
+    fn port_in16(&mut self, p: u16) -> u16 {
+        let v = if self.hw.is_some() {
+            self.input8(p) as u16 | ((self.input8(p.wrapping_add(1)) as u16) << 8)
+        } else {
+            self.touched = true;
+            self.dev.input16(p)
+        };
+        if self.trace.sees_ports() {
+            self.trace.port(p, v, true, false, self.trace_at);
+        }
+        v
+    }
+    fn port_out16(&mut self, p: u16, v: u16) {
+        if self.trace.sees_ports() {
+            self.trace.port(p, v, true, true, self.trace_at);
+        }
+        if self.hw.as_ref().is_some_and(|_| crate::pc::PcHardware::owns(p)) {
+            self.output8(p, v as u8);
+            self.output8(p.wrapping_add(1), (v >> 8) as u8);
+            return;
+        }
+        self.touched = true;
+        self.dev.output16(p, v)
+    }
+    fn take_irq(&mut self) -> Option<u8> {
+        let v = match &mut self.hw {
+            Some(hw) => hw.pic.acknowledge(),
+            None => self.irq.pop_front(),
+        };
+        self.touched |= v.is_some();
+        if let Some(vector) = v {
+            let at = self.trace_at;
+            self.trace.push(crate::trace::TraceEntry { kind: crate::trace::TraceKind::Irq { vector }, ..at });
+        }
+        v
+    }
+    fn fpu(&mut self) -> Option<&mut crate::fpu::Fpu> {
+        self.touched = true;
+        Some(&mut self.fpu)
+    }
+}
+
+impl System {
+    /// IN of a byte: the PC hardware of a booted OS, or Emu8086's devices.
+    fn input8(&mut self, p: u16) -> u8 {
         self.touched = true;
         match &mut self.hw {
             Some(hw) if crate::pc::PcHardware::owns(p) => hw.input8(p),
@@ -75,7 +137,9 @@ impl Bus for System {
             _ => self.dev.input8(p),
         }
     }
-    fn port_out8(&mut self, p: u16, v: u8) {
+
+    /// OUT of a byte: the PC hardware of a booted OS, or Emu8086's devices.
+    fn output8(&mut self, p: u16, v: u8) {
         self.touched = true;
         match &mut self.hw {
             Some(hw) if crate::pc::PcHardware::owns(p) => {
@@ -88,34 +152,6 @@ impl Bus for System {
             }
             _ => self.dev.output8(p, v),
         }
-    }
-    fn port_in16(&mut self, p: u16) -> u16 {
-        if self.hw.is_some() {
-            return self.port_in8(p) as u16 | ((self.port_in8(p.wrapping_add(1)) as u16) << 8);
-        }
-        self.touched = true;
-        self.dev.input16(p)
-    }
-    fn port_out16(&mut self, p: u16, v: u16) {
-        if self.hw.as_ref().is_some_and(|_| crate::pc::PcHardware::owns(p)) {
-            self.port_out8(p, v as u8);
-            self.port_out8(p.wrapping_add(1), (v >> 8) as u8);
-            return;
-        }
-        self.touched = true;
-        self.dev.output16(p, v)
-    }
-    fn take_irq(&mut self) -> Option<u8> {
-        let v = match &mut self.hw {
-            Some(hw) => hw.pic.acknowledge(),
-            None => self.irq.pop_front(),
-        };
-        self.touched |= v.is_some();
-        v
-    }
-    fn fpu(&mut self) -> Option<&mut crate::fpu::Fpu> {
-        self.touched = true;
-        Some(&mut self.fpu)
     }
 }
 
@@ -367,6 +403,8 @@ pub struct Machine {
     /// Deliver IRQ0 (INT 08h -> INT 1Ch) on timer ticks. When off, the BIOS tick count at
     /// 0040:006C is still advanced.
     pub timer_irq: bool,
+    /// Why the last run stopped at a trace breakpoint ([`Machine::take_break_reason`]).
+    break_reason: Option<String>,
     /// The last step entered a hardware interrupt handler ([`rustemu_target::Target::interrupted`]).
     pub(crate) interrupted: bool,
     /// Timer source: `None` = host clock (18.2 Hz), `Some(n)` = one tick every `n` instructions.
@@ -400,6 +438,8 @@ impl Machine {
                 keys: VecDeque::new(),
                 irq: VecDeque::new(),
                 hw: None,
+                trace: Default::default(),
+                trace_at: crate::trace::TraceEntry::EMPTY,
                 // ... and the 8087 coprocessor (the ESC instructions).
                 fpu: crate::fpu::Fpu::new(),
                 touched: false,
@@ -422,6 +462,7 @@ impl Machine {
             hard_disk: None,
             timer_irq: false,
             interrupted: false,
+            break_reason: None,
             instructions_per_tick: None,
             tick_instr: 0,
             tick_time: None,
@@ -818,6 +859,7 @@ impl Machine {
     /// Executes one instruction. Calls into BIOS/DOS stubs complete within the same step.
     pub fn step(&mut self) -> Event {
         let ev = self.step_cpu();
+        self.sys.trace.port_hit = None;
         self.sys.dev.tick(1);
         self.timer(1);
         ev
@@ -1042,12 +1084,81 @@ impl Machine {
     }
 
     fn step_inner(&mut self) -> Event {
+        if self.sys.trace.enabled {
+            self.trace_instruction();
+        }
         let ev = self.step_cpu_once();
         // The OS pulsed the CPU reset line through the keyboard controller (OUT 64h, FEh).
         if self.sys.hw.as_ref().is_some_and(|hw| hw.reset_requested) {
             return self.reboot();
         }
         ev
+    }
+
+    /// Recording the trace: the context of this instruction for its port accesses and IRQs,
+    /// and an `INT n` it is (BIOS code itself, in segment F000, is not traced).
+    fn trace_instruction(&mut self) {
+        let c = &self.cpu;
+        let at = crate::trace::TraceEntry {
+            instruction: c.instr_count,
+            cs: c.cs(),
+            ip: c.ip,
+            kind: crate::trace::TraceKind::Irq { vector: 0 },
+            regs: [c.regs[cpu::AX], c.regs[cpu::BX], c.regs[cpu::CX], c.regs[cpu::DX]],
+            ds_es: [c.sregs[cpu::DS], c.sregs[cpu::ES]],
+        };
+        self.sys.trace_at = at;
+        if let Some(vector) = self.int_at_pc() {
+            let ah = (self.cpu.regs[cpu::AX] >> 8) as u8;
+            let kind = crate::trace::TraceKind::Int { vector, ah, via_call: false, result: None };
+            self.sys.trace.push(crate::trace::TraceEntry { kind, ..at });
+        }
+    }
+
+    /// The vector of the `INT n` / `INT3` / `INTO` (with OF set) at CS:IP, outside the BIOS.
+    fn int_at_pc(&self) -> Option<u8> {
+        if self.cpu.cs() == ROM_SEG {
+            return None;
+        }
+        let pc = self.cpu.pc();
+        match self.sys.mem.read8(pc) {
+            0xCD => Some(self.sys.mem.read8((pc + 1) & 0xF_FFFF)),
+            0xCC => Some(3),
+            0xCE if self.cpu.flags & flags::OF != 0 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// An interrupt breakpoint for the instruction at CS:IP.
+    fn int_break_at_pc(&self) -> Option<crate::trace::IntBreak> {
+        let vector = self.int_at_pc()?;
+        self.sys.trace.int_break(vector, (self.cpu.regs[cpu::AX] >> 8) as u8)
+    }
+
+    /// A BIOS service `n` returned: its traced call gets AX and CF. Without one (an OS reached
+    /// the service by a far call to the old vector) a call is recorded, at the caller's return
+    /// address on the stack — unless an IRQ of this vector entered it.
+    fn trace_service(&mut self, n: u8, ss: u16, sp: u16) {
+        let (ax, cf) = (self.cpu.regs[cpu::AX], self.cpu.flags & flags::CF != 0);
+        if self.sys.trace.complete(n, ax, cf) {
+            return;
+        }
+        let irq = self.sys.trace.entries().last().is_some_and(|e| e.kind == crate::trace::TraceKind::Irq { vector: n });
+        if irq {
+            return;
+        }
+        let ip = self.sys.mem.read16(linear(ss, sp));
+        let cs = self.sys.mem.read16(linear(ss, sp.wrapping_add(2)));
+        let at = self.sys.trace_at;
+        let ah = (at.regs[0] >> 8) as u8;
+        let kind = crate::trace::TraceKind::Int { vector: n, ah, via_call: true, result: Some((ax, cf)) };
+        self.sys.trace.push(crate::trace::TraceEntry { cs, ip, kind, ..at });
+    }
+
+    /// Why the last [`Machine::run`] stopped with [`Event::Breakpoint`] when it was not an
+    /// address breakpoint: an interrupt or port breakpoint of the trace ("INT 13h AH=02").
+    pub fn take_break_reason(&mut self) -> Option<String> {
+        self.break_reason.take()
     }
 
     fn step_cpu_once(&mut self) -> Event {
@@ -1083,8 +1194,22 @@ impl Machine {
                 ev = Event::Breakpoint;
                 break;
             }
+            if done > 0
+                && !self.sys.trace.int_breaks.is_empty()
+                && let Some(b) = self.int_break_at_pc()
+            {
+                let ah = b.ah.map(|a| format!(" AH={a:02X}h")).unwrap_or_default();
+                self.break_reason = Some(format!("INT {:02X}h{ah}", b.vector));
+                ev = Event::Breakpoint;
+                break;
+            }
             let e = self.step_cpu();
             done += 1;
+            if let Some((port, out)) = self.sys.trace.port_hit.take() {
+                self.break_reason = Some(format!("{} port {port:04X}h", if out { "OUT to" } else { "IN from" }));
+                ev = if e == Event::Continue { Event::Breakpoint } else { e };
+                break;
+            }
             pending += 1;
             if pending == SLICE {
                 self.sys.dev.tick(pending);
@@ -1130,7 +1255,10 @@ impl Machine {
                     self.wait_until = sys.wait_until;
                     for (d, i, value) in sys.floppy_undo.into_iter().rev() {
                         match (d, &mut self.hard_disk) {
-                            (0x80, Some(hd)) => hd.data[i] = value,
+                            (0x80, Some(hd)) => {
+                                hd.data[i] = value;
+                                hd.mark_dirty(i, 1);
+                            }
                             _ => self.floppies[d as usize][i] = value,
                         }
                     }
@@ -1309,6 +1437,9 @@ impl Machine {
         match r {
             Svc::Ret => {
                 self.dos.waiting = false;
+                if self.sys.trace.enabled {
+                    self.trace_service(n, ss, sp);
+                }
                 let f = self.sys.mem.read16(fl_addr);
                 let nf = (f & !flags::STATUS) | (self.cpu.flags & flags::STATUS);
                 self.sys.mem.write16(fl_addr, nf);
@@ -1476,6 +1607,43 @@ mod irq_step_tests {
         let (now, before) = (m.sys.hw.as_ref().unwrap(), hw.as_ref().unwrap());
         assert_eq!((now.pic.irr, now.pic.isr, &now.keyboard), (before.pic.irr, before.pic.isr, &before.keyboard));
         assert!(m.sys.keys.is_empty());
+    }
+
+    /// The trace records INT calls with what the BIOS answered and port accesses; its
+    /// breakpoints stop before an INT and after a port access.
+    #[test]
+    fn trace_records_and_stops_on_interrupts_and_ports() {
+        use crate::trace::{IntBreak, TraceKind};
+        // MOV AH,0Eh; MOV AL,'A'; INT 10h; OUT 50h,AL; IN AL,51h; MOV AX,4C00h; INT 21h
+        let code = [0xB4, 0x0E, 0xB0, 0x41, 0xCD, 0x10, 0xE6, 0x50, 0xE4, 0x51, 0xB8, 0x00, 0x4C, 0xCD, 0x21];
+        let mut m = Machine::new();
+        m.load_com(&code).unwrap();
+        m.sys.trace.enabled = true;
+        assert_eq!(m.run(100), Event::Terminated(0));
+        let kinds: Vec<TraceKind> = m.sys.trace.entries().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds[..3],
+            [
+                TraceKind::Int { vector: 0x10, ah: 0x0E, via_call: false, result: Some((0x0E41, false)) },
+                TraceKind::Out { port: 0x50, value: 0x41, word: false },
+                TraceKind::In { port: 0x51, value: 0xFF, word: false },
+            ]
+        );
+        assert!(matches!(kinds[3], TraceKind::Int { vector: 0x21, ah: 0x4C, .. }));
+        assert_eq!(m.sys.trace.entries().next().unwrap().ip, 0x104);
+        assert_eq!(m.sys.trace.ints[&(0x10, 0x0E)], 1);
+
+        // Breakpoints: before INT 10h AH=0Eh, after IN from port 51h.
+        m.load_com(&code).unwrap();
+        m.sys.trace.int_breaks.push(IntBreak { vector: 0x10, ah: Some(0x0E) });
+        m.sys.trace.port_breaks.push(0x51);
+        assert_eq!(m.run(100), Event::Breakpoint);
+        assert_eq!(m.cpu.ip, 0x104);
+        assert_eq!(m.take_break_reason().as_deref(), Some("INT 10h AH=0Eh"));
+        assert_eq!(m.run(100), Event::Breakpoint);
+        assert_eq!(m.cpu.ip, 0x10A);
+        assert_eq!(m.take_break_reason().as_deref(), Some("IN from port 0051h"));
+        assert_eq!(m.run(100), Event::Terminated(0));
     }
 
     /// INT 19h in a booted OS boots the floppy again; in a program it ends the program.

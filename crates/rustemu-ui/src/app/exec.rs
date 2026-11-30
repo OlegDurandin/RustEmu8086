@@ -337,7 +337,14 @@ impl App {
             }
             Event::Breakpoint => {
                 self.run = RunMode::Paused;
-                self.status = format!("Breakpoint at {at}");
+                self.status = match self.session.x86_mut().and_then(|m| m.take_break_reason()) {
+                    // An interrupt or port breakpoint of the trace.
+                    Some(why) => {
+                        self.windows[Tool::Trace] = true;
+                        format!("Breakpoint: {why} at {at}")
+                    }
+                    None => format!("Breakpoint at {at}"),
+                };
             }
             Event::Error(e) => {
                 self.run = RunMode::Paused;
@@ -353,6 +360,7 @@ impl App {
         self.apply_mips_devices();
         let begin = web_time::Instant::now();
         self.catching(|app| app.tick_inner(ctx));
+        self.hard_disk_tick(ctx.input(|i| i.time));
         self.exec.tick_ms = begin.elapsed().as_secs_f64() * 1000.0;
         self.exec.max_tick_ms = self.exec.max_tick_ms.max(self.exec.tick_ms);
         self.sync_mips_files();

@@ -358,6 +358,9 @@ impl Machine {
     fn disk_rw(&mut self, write: bool) -> Result<u8, u8> {
         let (drive, start, len) = self.disk_place()?;
         let (es, bx) = (self.cpu.sregs[ES], self.cpu.regs[BX]);
+        if write && drive == 0x80 {
+            self.hard_disk.as_mut().expect("placed").mark_dirty(start, len);
+        }
         let image = if drive == 0x80 {
             &mut self.hard_disk.as_mut().expect("placed").data
         } else {

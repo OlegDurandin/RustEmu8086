@@ -56,6 +56,17 @@ impl App {
     /// written again.
     pub fn persist(&mut self, storage: &mut dyn eframe::Storage) {
         use base64::Engine;
+        // eframe saves before quitting: the hard disk's last changes go to its file.
+        if let Err(e) = self.flush_hard_disk() {
+            self.notice(
+                "Hard disk",
+                &format!(
+                    "Changes of the hard disk could not be written:
+
+{e}"
+                ),
+            );
+        }
         self.store_settings();
         let settings = ron::ser::to_string(&*self.user_settings()).unwrap_or_default();
         self.put(storage, eframe::APP_KEY, settings);

@@ -227,14 +227,14 @@ pub fn virtual_drive_menu(app: &mut App, ui: &mut Ui) {
     hard_disk_menu(app, ui);
 }
 
-/// The hard disk part of the virtual drive menu: create, load, save, remove, boot. Desktop only:
-/// the browser shows where to get the desktop app (a disk image of hundreds of megabytes does not
-/// belong in a web page's memory and storage).
+/// The hard disk part of the virtual drive menu: create, open, copy, remove, boot. The disk
+/// lives in an image file (changes are written back, it is attached again at the next start —
+/// see [`App::flush_hard_disk`]). Desktop only: the browser shows where to get the desktop app (a
+/// disk image of hundreds of megabytes does not belong in a web page's memory and storage).
 fn hard_disk_menu(app: &mut App, ui: &mut Ui) {
-    use rustemu_core::disk::HardDisk;
     let present = app.session.x86().is_some_and(|m| m.hard_disk.is_some());
     ui.menu_button("hard disk", |ui| {
-        ui.set_min_width(260.0);
+        ui.set_min_width(300.0);
         if app.front.browser {
             ui.label("A hard disk (installing an OS such as FreeDOS) is in the desktop app.");
             if ui.link("Download RustEmu8086 for the desktop").on_hover_text(crate::app::RELEASES_URL).clicked() {
@@ -251,6 +251,10 @@ fn hard_disk_menu(app: &mut App, ui: &mut Ui) {
                 d.heads,
                 d.sectors
             ));
+            match app.hard_disk_file() {
+                Some(f) => ui.weak(format!("file: {}", f.display())),
+                None => ui.weak("in memory only: save a copy to keep it"),
+            };
         } else {
             ui.weak("no hard disk");
         }
@@ -258,33 +262,48 @@ fn hard_disk_menu(app: &mut App, ui: &mut Ui) {
         ui.menu_button("create new hard disk", |ui| {
             for mb in [32, 64, 128] {
                 if ui
-                    .button(format!("{mb} MB"))
-                    .on_hover_text("An empty disk (INT 13h drive 80h): an OS partitions and formats it")
+                    .button(format!("{mb} MB…"))
+                    .on_hover_text(
+                        "An empty disk in a new image file (INT 13h drive 80h): an OS partitions and formats it",
+                    )
                     .clicked()
                 {
-                    attach(app, HardDisk::new(mb), &format!("an empty {mb} MB hard disk"));
                     ui.close();
+                    if let Some(p) = crate::platform::save_file(&[("Disk image", &["img"])], None, "harddisk.img") {
+                        let done = app.create_hard_disk(&p, mb);
+                        report(app, done, &format!("an empty {mb} MB hard disk in {}", p.display()));
+                    }
                 }
             }
         });
-        if ui.button("load hard disk image…").clicked()
-            && let Some(p) = crate::platform::pick_file(&[], None)
+        if ui
+            .button("open hard disk image…")
+            .on_hover_text("The disk is this file: what the OS writes goes back into it")
+            .clicked()
         {
-            let disk = read_image(&p, rustemu_core::disk::MAX_BYTES).and_then(HardDisk::from_image);
-            attach(app, disk, &p.display().to_string());
+            ui.close();
+            if let Some(p) = crate::platform::pick_file(&[("Disk image", &["img", "ima", "dsk", "bin"])], None) {
+                let done = app.open_hard_disk(&p);
+                report(app, done, &p.display().to_string());
+            }
         }
-        if ui.add_enabled(present, egui::Button::new("save hard disk image…")).clicked()
-            && let Some(p) = crate::platform::save_file(&[], None, "harddisk.img")
-            && let Some(d) = app.session.x86().and_then(|m| m.hard_disk.as_ref())
-            && let Err(e) = std::fs::write(&p, &d.data)
-        {
-            app.notice("Virtual drive", &e.to_string());
+        if ui.add_enabled(present, egui::Button::new("save a copy as…")).clicked() {
+            ui.close();
+            if let Some(p) = crate::platform::save_file(&[("Disk image", &["img"])], None, "harddisk-copy.img")
+                && let Err(e) = app.save_hard_disk_copy(&p)
+            {
+                app.notice("Virtual drive", &e);
+            }
         }
-        if ui.add_enabled(present, egui::Button::new("remove hard disk")).clicked()
-            && let Some(m) = app.session.x86_mut()
+        if ui
+            .add_enabled(present, egui::Button::new("remove hard disk"))
+            .on_hover_text("Detaches it (the file stays as it is)")
+            .clicked()
         {
-            m.attach_hard_disk(None);
-            app.status = "Hard disk removed".into();
+            match app.remove_hard_disk() {
+                Ok(()) => app.status = "Hard disk removed".into(),
+                Err(e) => app.notice("Virtual drive", &e),
+            }
         }
         ui.separator();
         if ui
@@ -299,7 +318,7 @@ fn hard_disk_menu(app: &mut App, ui: &mut Ui) {
 }
 
 /// Reads a disk image of at most `max` bytes; a larger file is refused before it is read.
-fn read_image(path: &std::path::Path, max: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_image(path: &std::path::Path, max: usize) -> Result<Vec<u8>, String> {
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if len > max as u64 {
         return Err(format!("{} is {len} bytes: a disk image here is at most {max} bytes", path.display()));
@@ -307,14 +326,10 @@ fn read_image(path: &std::path::Path, max: usize) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
-fn attach(app: &mut App, disk: Result<rustemu_core::disk::HardDisk, String>, what: &str) {
-    match (disk, app.session.x86_mut()) {
-        (Ok(d), Some(m)) => {
-            m.attach_hard_disk(Some(d));
-            app.status = format!("Hard disk attached: {what} (INT 13h drive 80h)");
-        }
-        (Err(e), _) => app.notice("Virtual drive", &e),
-        (_, None) => {}
+fn report(app: &mut App, done: Result<(), String>, what: &str) {
+    match done {
+        Ok(()) => app.status = format!("Hard disk attached: {what} (INT 13h drive 80h)"),
+        Err(e) => app.notice("Virtual drive", &e),
     }
 }
 

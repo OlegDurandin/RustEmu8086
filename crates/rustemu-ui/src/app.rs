@@ -21,6 +21,7 @@ mod build;
 mod emulator_cmds;
 mod exec;
 mod files;
+mod harddisk;
 mod session;
 mod shortcuts;
 mod state;
@@ -117,6 +118,9 @@ pub struct Settings {
     /// Drive C: of DOS programs is the folder of the program instead of its own folder (the
     /// desktop; programs can then change and delete the files next to the source).
     pub drive_c_source_folder: bool,
+    /// The image file of the 8086 hard disk (the desktop): attached at the start, written back
+    /// while running (see [`App::flush_hard_disk`]).
+    pub hard_disk: Option<PathBuf>,
     /// What the MIPS workspace remembers (the 8086 one keeps it in the fields above).
     pub mips: ArchSettings,
     /// Settings of the MIPS keyboard, display and bitmap display.
@@ -214,6 +218,7 @@ impl Default for Settings {
             syntax: SyntaxChoice::Auto,
             sessions: Vec::new(),
             drive_c_source_folder: false,
+            hard_disk: None,
             mips: ArchSettings::default(),
             mips_devices: Default::default(),
             mars: Default::default(),
@@ -698,6 +703,12 @@ pub struct App {
     /// Isolated offline exercise checks and their public feedback (of this workspace's
     /// document: parked with it).
     pub learning: crate::learning::LearningState,
+    /// When the hard disk's changed sectors were last written to its file (egui time, s).
+    pub(crate) hard_disk_flushed: f64,
+    /// A failed write of the hard disk was reported (once until a write succeeds).
+    pub(crate) hard_disk_warned: bool,
+    /// The interrupts and ports window: what it shows, the breakpoint being typed.
+    pub trace_view: crate::trace_ui::TraceView,
     /// Breakpoints, watches, conditions.
     pub debugger: Debugger,
     /// Positions of the views.
@@ -768,6 +779,7 @@ impl App {
             app.restore_drive(storage);
             app.restore_browser(storage);
         }
+        app.restore_hard_disk();
         crate::fonts::install(&cc.egui_ctx);
         app.apply_theme(&cc.egui_ctx);
         app
@@ -796,6 +808,9 @@ impl App {
             program: Default::default(),
             exec: Default::default(),
             learning: Default::default(),
+            hard_disk_flushed: 0.0,
+            hard_disk_warned: false,
+            trace_view: Default::default(),
             debugger: Default::default(),
             view: Default::default(),
             dialogs: Default::default(),

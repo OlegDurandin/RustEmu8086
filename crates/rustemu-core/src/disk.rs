@@ -23,6 +23,9 @@ pub struct HardDisk {
     pub heads: u8,
     /// Sectors per track, 1..=63.
     pub sectors: u8,
+    /// Sectors written since [`HardDisk::take_dirty`]: one bit each (a file behind the disk is
+    /// brought up to date by writing only them).
+    dirty: Vec<u64>,
 }
 
 impl HardDisk {
@@ -34,7 +37,7 @@ impl HardDisk {
         };
         let cylinders = (bytes / (16 * 63 * SECTOR)).clamp(1, 1024);
         let len = cylinders * 16 * 63 * SECTOR;
-        Ok(HardDisk { data: vec![0; len], cylinders: cylinders as u16, heads: 16, sectors: 63 })
+        Ok(HardDisk::with(vec![0; len], cylinders as u16, 16, 63))
     }
 
     /// A disk from an image file. The geometry comes from the partition table when there is one
@@ -51,7 +54,48 @@ impl HardDisk {
         let cylinder = heads as usize * sectors as usize * SECTOR;
         let cylinders = data.len().div_ceil(cylinder).min(1024);
         data.resize(cylinders * cylinder, 0);
-        Ok(HardDisk { data, cylinders: cylinders as u16, heads, sectors })
+        Ok(HardDisk::with(data, cylinders as u16, heads, sectors))
+    }
+
+    fn with(data: Vec<u8>, cylinders: u16, heads: u8, sectors: u8) -> HardDisk {
+        let dirty = vec![0; (data.len() / SECTOR).div_ceil(64)];
+        HardDisk { data, cylinders, heads, sectors, dirty }
+    }
+
+    /// Notes that bytes `start..start + len` were written.
+    pub fn mark_dirty(&mut self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        for s in start / SECTOR..=(start + len - 1) / SECTOR {
+            if let Some(w) = self.dirty.get_mut(s / 64) {
+                *w |= 1 << (s % 64);
+            }
+        }
+    }
+
+    /// Some sector was written since the last [`HardDisk::take_dirty`].
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.iter().any(|&w| w != 0)
+    }
+
+    /// The written parts since the last call, as byte ranges (adjacent sectors merged), and
+    /// forgets them.
+    pub fn take_dirty(&mut self) -> Vec<std::ops::Range<usize>> {
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        for (i, w) in self.dirty.iter_mut().enumerate() {
+            let mut bits = std::mem::take(w);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let start = (i * 64 + b) * SECTOR;
+                match runs.last_mut() {
+                    Some(r) if r.end == start => r.end += SECTOR,
+                    _ => runs.push(start..start + SECTOR),
+                }
+            }
+        }
+        runs
     }
 
     /// Byte offset of cylinder / head / sector (sector numbers start at 1), when inside the disk.
@@ -105,5 +149,16 @@ mod tests {
         let d = HardDisk::from_image(image).unwrap();
         assert_eq!((d.cylinders, d.heads, d.sectors), (20, 8, 17));
         assert_eq!(d.data.len(), 20 * 8 * 17 * 512);
+    }
+
+    #[test]
+    fn written_sectors_are_merged_and_forgotten() {
+        let mut d = HardDisk::new(1).unwrap();
+        assert!(!d.is_dirty());
+        d.mark_dirty(512, 1024); // sectors 1, 2
+        d.mark_dirty(1536, 1); // sector 3
+        d.mark_dirty(64 * 512 - 1, 2); // sectors 63, 64 (two words of the bitmap)
+        assert_eq!(d.take_dirty(), [512..2048, 63 * 512..65 * 512]);
+        assert!(!d.is_dirty() && d.take_dirty().is_empty());
     }
 }

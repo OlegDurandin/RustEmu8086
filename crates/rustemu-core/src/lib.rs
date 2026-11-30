@@ -19,6 +19,7 @@ pub mod memdrive;
 pub mod pc;
 pub mod robot;
 pub mod target;
+pub mod trace;
 pub mod video;
 
 pub use bus::{Bus, Memory, linear};

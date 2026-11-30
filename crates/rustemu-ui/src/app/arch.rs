@@ -242,6 +242,7 @@ impl App {
             | Tool::Stack
             | Tool::Console
             | Tool::Log
+            | Tool::Trace
             | Tool::ValueViewer
             | Tool::Library => x86,
             Tool::RunIo | Tool::MmioDisplay | Tool::Bitmap | Tool::DigitalLab => !x86,

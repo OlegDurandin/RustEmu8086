@@ -1659,28 +1659,87 @@ fn type_in_gui(h: &mut Harness<'static, App>, text: &str) {
     }
 }
 
-/// Emulator → Virtual drive → hard disk → create new hard disk → 64 MB attaches an empty disk.
+/// The hard disk lives in a file: created there, changed sectors written back while running,
+/// attached again by the next start; Resource usage reports it.
 #[test]
-fn hard_disk_menu_creates_a_disk() {
+fn hard_disk_is_kept_in_its_file() {
+    let dir = std::env::temp_dir().join(format!("rustemu_hd_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("c.img");
     let mut h = harness(app_with_example(0));
     h.run();
+    // The menu: create (asks for a file), open, copy, remove, boot.
     h.get_by_label("Emulator").click();
     h.run();
     h.get_by_label("Virtual drive").click();
     h.run();
     h.get_by_label("hard disk").click();
     h.run();
+    h.get_by_label("no hard disk");
+    h.get_by_label("open hard disk image…");
     h.get_by_label("create new hard disk").click();
     h.run();
-    h.get_by_label("64 MB").click();
-    h.run();
-    let disk = h.state().session.x86().unwrap().hard_disk.as_ref().expect("a hard disk");
-    assert_eq!((disk.cylinders, disk.heads, disk.sectors), (130, 16, 63));
-    assert!(h.state().status.contains("an empty 64 MB hard disk"), "{}", h.state().status);
-    // Options → Resource usage reports it.
+    h.get_by_label("64 MB…");
+    // What "64 MB…" does once the file is chosen.
+    h.state_mut().create_hard_disk(&file, 64).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 130 * 16 * 63 * 512);
+    assert_eq!(h.state().hard_disk_file(), Some(file.as_path()));
     let report = h.state().resource_usage();
     let disk = report.usage.iter().find(|r| r.resource == rustemu_target::resources::Resource::DiskBytes);
     assert_eq!(disk.map(|r| (r.used, r.owner)), Some((130 * 16 * 63 * 512, "hard disk")));
+    // A boot sector writes sector 2 with INT 13h; the paused app writes it to the file at once.
+    #[rustfmt::skip]
+    let code = [
+        0x31, 0xC0, 0x8E, 0xC0, 0xBB, 0x00, 0x06, 0xC6, 0x07, 0x5A,       // ES:BX = 0:600, [600h] = 5Ah
+        0xB8, 0x01, 0x03, 0xB9, 0x02, 0x00, 0xBA, 0x80, 0x00, 0xCD, 0x13, // write C0 H0 S2
+        0xF4,
+    ];
+    let m = h.state_mut().session.x86_mut().unwrap();
+    m.load_boot(&code).unwrap();
+    m.run(100);
+    assert!(m.hard_disk.as_ref().unwrap().is_dirty());
+    let ctx = h.ctx.clone();
+    h.state_mut().tick(&ctx);
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(bytes[512], 0x5A);
+    assert!(!h.state().session.x86().unwrap().hard_disk.as_ref().unwrap().is_dirty());
+    // The next start attaches it again.
+    h.state_mut().store_settings();
+    let mut next = App::with_settings(h.state().settings.clone());
+    next.restore_hard_disk();
+    assert_eq!(next.session.x86().unwrap().hard_disk.as_ref().unwrap().data[512], 0x5A);
+    // Removed: detached and forgotten (the file stays).
+    next.remove_hard_disk().unwrap();
+    assert!(next.settings.hard_disk.is_none() && next.session.x86().unwrap().hard_disk.is_none());
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The interrupts & ports window: the log of a booted program, and a breakpoint on INT 13h that
+/// stops before the call with its reason in the status line.
+#[test]
+fn trace_window_logs_and_breaks_on_interrupts() {
+    use rustemu_core::trace::IntBreak;
+    let mut h = harness(app_with_example(0));
+    h.run();
+    // MOV AH,0Eh; MOV AL,'A'; INT 10h; MOV AH,8; MOV DL,0; INT 13h; HLT
+    let code = [0xB4, 0x0E, 0xB0, 0x41, 0xCD, 0x10, 0xB4, 0x08, 0xB2, 0x00, 0xCD, 0x13, 0xF4];
+    let m = h.state_mut().session.x86_mut().unwrap();
+    m.load_boot(&code).unwrap();
+    m.sys.trace.enabled = true;
+    m.sys.trace.int_breaks.push(IntBreak { vector: 0x13, ah: Some(0x08) });
+    h.state_mut().windows[Tool::Trace] = true;
+    h.state_mut().start_run();
+    for _ in 0..10 {
+        let ctx = h.ctx.clone();
+        h.state_mut().tick(&ctx);
+        h.step();
+    }
+    assert!(h.state().status.starts_with("Breakpoint: INT 13h AH=08h at 0000:7C0A"), "{}", h.state().status);
+    h.run_steps(4);
+    h.get_by_label_contains("INT 10h AH=0Eh Teletype output");
+    h.get_by_label_contains("before INT 13h AH=08h");
+    save(&mut h, "67_trace_window");
 }
 
 /// In the browser the hard disk menu only points to the desktop app.

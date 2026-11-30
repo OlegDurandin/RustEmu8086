@@ -42,6 +42,9 @@ fn main() {
         };
         m.attach_hard_disk(Some(disk.expect("HDD")));
     }
+    // TRACE=n: record the machine's trace (INT, ports, IRQ) and print its first n events.
+    let trace_first: Option<usize> = std::env::var("TRACE").ok().and_then(|v| v.parse().ok());
+    s.x86_mut().unwrap().sys.trace.enabled = trace_first.is_some();
     // BOOT=hd: boot from the hard disk instead of FLOPPY_0.
     if std::env::var("BOOT").as_deref() == Ok("hd") {
         s.boot_from_hard_disk().unwrap();
@@ -212,6 +215,15 @@ fn main() {
     // TAIL=seconds: run this long after the last key.
     if let Some(t) = std::env::var("TAIL").ok().and_then(|v| v.parse::<f64>().ok()) {
         ev = run(&mut s, Duration::from_secs_f64(t));
+    }
+    if let Some(n) = trace_first {
+        println!("--- trace: first {n} events ---");
+        for e in s.x86().unwrap().sys.trace.entries().take(n) {
+            println!(
+                "{:>10} {:04X}:{:04X} {:?} AX={:04X} BX={:04X} CX={:04X} DX={:04X} ES={:04X}",
+                e.instruction, e.cs, e.ip, e.kind, e.regs[0], e.regs[1], e.regs[2], e.regs[3], e.ds_es[1]
+            );
+        }
     }
     // HDD_OUT=<file>: save the hard disk image.
     if let (Ok(out), Some(d)) = (std::env::var("HDD_OUT"), &s.x86().unwrap().hard_disk) {
